@@ -10,7 +10,7 @@ MCP server that chunks large diff files for efficient LLM navigation. Uses file-
 Diff File → Canonicalize Path → Hash Content → Cache Check → Parse → Filter → Chunk → Index → Tools
 ```
 
-The server uses FastMCP with module-level `@mcp.tool()` decorated sync functions (not a class). Resources use `@mcp.resource()`. Error handling is automatic: `ValueError` raised in any tool function is caught by FastMCP and returned as `CallToolResult(isError=True)`. All tools have `annotations={"readOnlyHint": True}` and `structured_output=False` (to prevent `outputSchema` generation).
+The server uses FastMCP with module-level `@mcp.tool()` decorated sync functions (not a class). Resources use `@mcp.resource()`. Error handling is automatic: `ValueError` raised in any tool function is caught by FastMCP and returned as `CallToolResult(isError=True)`. All tools have `annotations={"readOnlyHint": True}` except `unload_diff`, which mutates session state and carries `readOnlyHint=False`; all tools set `structured_output=False` (to prevent `outputSchema` generation).
 
 ## Tools
 
@@ -20,6 +20,7 @@ The server uses FastMCP with module-level `@mcp.tool()` decorated sync functions
 def load_diff(
     absolute_file_path: str,
     max_chunk_lines: int = 1000,
+    max_chunk_bytes: Optional[int] = None,
     skip_trivial: bool = True,
     skip_generated: bool = True,
     include_patterns: Optional[str] = None,
@@ -30,12 +31,18 @@ def load_diff(
 
 **Returns:** `{"chunks": int, "files": int, "total_lines": int, "file_path": str, "files_excluded": int}`
 
+### Budget parameters
+
+- `max_chunk_bytes` on `load_diff` caps each chunk's UTF-8 byte size (default 12000; env `DIFFCHUNK_MAX_CHUNK_BYTES`). Oversized files split at hunk boundaries; a single hunk over budget stays whole.
+- `get_chunk` output is guarded at 19000 bytes (env `DIFFCHUNK_MAX_OUTPUT_BYTES`) with an inline `[TRUNCATED]` marker naming retry options.
+
 ### Empty results
 
 An empty diff (or one whose changes are all filtered out) loads as a success with zero chunks; it is not an error. `DiffSession.empty_reason` holds the reason string when the session is empty.
 
 - `load_diff` adds `"empty": true` and `"reason": str` to its result: `{"chunks": 0, "files": 0, "total_lines": 0, "file_path": str, "files_excluded": int, "empty": true, "reason": str}`
 - `list_chunks` returns `{"chunks": [], "total_token_count": 0, "empty": true, "reason": str}`
+- `get_file_diffs` returns `{"files": [], "not_found": [requested paths], "omitted": [], "truncated": false, "bytes": 0, "empty": true, "reason": str}`
 - `get_chunk` raises `ValueError` naming the empty situation ("the diff is empty or all changes were filtered out") instead of the chunk-not-found message
 - `get_file_diff` raises `ValueError` ("no files in the diff - it is empty or fully filtered") instead of the no-match message
 
@@ -56,8 +63,8 @@ def list_chunks(absolute_file_path: str) -> Dict[str, Any]
       "chunk": 1,
       "files": ["src/main.py", "src/utils.py"],
       "file_details": [
-        {"path": "src/main.py", "lines": 120},
-        {"path": "src/utils.py", "lines": 45}
+        {"path": "src/main.py", "lines": 120, "added": 30, "removed": 12},
+        {"path": "src/utils.py", "lines": 45, "added": 10, "removed": 0}
       ],
       "lines": 165,
       "token_count": 412,
@@ -67,6 +74,8 @@ def list_chunks(absolute_file_path: str) -> Dict[str, Any]
   "total_token_count": 412
 }
 ```
+
+Each `file_details` entry carries `path`, `lines` (non-empty line total), and `added`/`removed` counts from diff body lines (`+`/`-`); hunk headers and file metadata count toward neither.
 
 ### get_chunk (Auto-loading)
 
@@ -101,6 +110,39 @@ def get_file_diff(absolute_file_path: str, file_path: str) -> str
 **Returns:** Formatted string with the `diff --git` header and all hunks for the specified file.
 Raises `ValueError` if `file_path` is empty or whitespace-only, or if the pattern matches zero or more than one file.
 
+### get_file_diffs (Auto-loading)
+
+```python
+def get_file_diffs(
+    absolute_file_path: str,
+    file_paths: List[str],
+    max_bytes: int = 20000,
+) -> Dict[str, Any]
+```
+
+**Parameters:**
+- `file_paths` – Non-empty list of file paths or glob patterns; globs may match multiple files.
+- `max_bytes` – Maximum UTF-8 bytes for the returned `files` payload (default 20000).
+
+**Returns:** Dictionary with:
+
+- `files` – `[{"path": str, "diff": str, "lines": int}, ...]` in requested order (deduped). `diff` is the complete `diff --git` section, joined across sections when a file has several; files are never truncated mid-content.
+- `not_found` – Requested paths that matched nothing.
+- `omitted` – Found-but-dropped paths when the byte cap stopped addition (whole files only). `truncated` is true iff `omitted` is non-empty.
+- `bytes` – Encoded size of the returned `files` payload.
+
+One `parse_diff_file` pass serves the entire batch. Raises `ValueError` when `file_paths` is not a non-empty list of non-empty strings or `max_bytes` is not a positive integer.
+
+### unload_diff
+
+```python
+def unload_diff(absolute_file_path: str) -> Dict[str, Any]
+```
+
+**Returns:** `{"unloaded": bool, "file_path": str, "remaining_sessions": int}`
+
+Removes the session for the diff file's cache key. Unloading a path that was never loaded is a success with `unloaded: false` - tools auto-load again on next access. This is the only session removal path (no TTL or auto-expiry). Registered with `readOnlyHint=False` since it mutates server session state.
+
 ### get_current_overview
 
 ```python
@@ -121,6 +163,7 @@ class DiffChunk:
     parent_file: str | None = None        # For large file sub-chunks
     sub_chunk_index: int | None = None    # Sub-chunk position
     file_line_counts: Dict[str, int] = field(default_factory=dict)  # Per-file line counts
+    file_change_counts: Dict[str, tuple[int, int]] = field(default_factory=dict)  # Per-file (added, removed)
 
 @dataclass
 class ChunkInfo:
@@ -131,7 +174,7 @@ class ChunkInfo:
     token_count: int = 0                                        # Estimated token count (len(content) // 4)
     parent_file: str | None = None
     sub_chunk_index: int | None = None
-    file_details: List[Dict[str, Any]] = field(default_factory=list)  # [{"path": str, "lines": int}]
+    file_details: List[Dict[str, Any]] = field(default_factory=list)  # [{"path": str, "lines": int, "added": int, "removed": int}]
 
 @dataclass 
 class DiffSession:
@@ -199,7 +242,7 @@ src/
 ### File Matching
 
 - Pattern matching (glob) is case-insensitive, matching macOS/Windows filesystem behavior
-- Both `find_chunks_for_files` and `get_file_diff` use case-insensitive comparison
+- `find_chunks_for_files`, `get_file_diff`, and `get_file_diffs` use case-insensitive comparison; `get_file_diffs` applies the same exact → case-insensitive → glob chain per requested path, with globs allowed to match multiple files
 
 ## Format Options
 

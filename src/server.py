@@ -86,7 +86,7 @@ def list_chunks(
         str, Field(description="Absolute path to the diff file")
     ],
 ) -> str:
-    """Get an overview of all chunks in a diff file with file mappings and summaries. Auto-loads the diff file with optimal defaults if not already loaded. Use this as your first step to understand the scope and structure of changes before diving into specific chunks. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT attempt to read the diff file directly as it will exceed context limits. This tool provides the roadmap for systematic chunk-by-chunk analysis. If using tracking documents to resume analysis, use this to orient yourself to remaining work. Each chunk includes a `token_count` estimate, and the response includes `total_token_count` for context-budget planning."""
+    """Get an overview of all chunks in a diff file with file mappings and summaries. Auto-loads the diff file with optimal defaults if not already loaded. Use this as your first step to understand the scope and structure of changes before diving into specific chunks. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT attempt to read the diff file directly as it will exceed context limits. This tool provides the roadmap for systematic chunk-by-chunk analysis. If using tracking documents to resume analysis, use this to orient yourself to remaining work. Each chunk includes a `token_count` estimate, and the response includes `total_token_count` for context-budget planning. Each `file_details` entry also carries `added`/`removed` line counts for per-file change stats."""
     logger.info("list_chunks: %s", os.path.basename(absolute_file_path))
     logger.debug("list_chunks full path: %s", absolute_file_path)
     result = tools.list_chunks(absolute_file_path=absolute_file_path)
@@ -173,3 +173,49 @@ def get_file_diff(
         file_path=file_path,
     )
     return result
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+def get_file_diffs(
+    absolute_file_path: Annotated[
+        str, Field(description="Absolute path to the diff file")
+    ],
+    file_paths: Annotated[
+        list[str],
+        Field(
+            description="File paths or glob patterns to extract (e.g. ['src/main.py', '*.config']); globs may match multiple files"
+        ),
+    ],
+    max_bytes: Annotated[
+        int,
+        Field(
+            description="Maximum UTF-8 bytes for the returned file diffs (default: 20000); files beyond the cap are named in `omitted`"
+        ),
+    ] = 20000,
+) -> str:
+    """Extract the complete diffs for several files in a single call. One parse pass over the diff file serves the whole batch, so fetching many files here costs one parse instead of one get_file_diff call per file. Each requested path resolves exact, case-insensitive, or glob (globs may match multiple files); matched files are returned whole, never truncated mid-content, and when the byte cap stops addition the remaining found files are named in `omitted` with `truncated: true`. Auto-loads the diff file if not already loaded. get_file_diff remains the single-file tool."""
+    logger.info(
+        "get_file_diffs: %s files=%d",
+        os.path.basename(absolute_file_path),
+        len(file_paths),
+    )
+    logger.debug("get_file_diffs full path: %s", absolute_file_path)
+    result = tools.get_file_diffs(
+        absolute_file_path=absolute_file_path,
+        file_paths=file_paths,
+        max_bytes=max_bytes,
+    )
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False), structured_output=False)
+def unload_diff(
+    absolute_file_path: Annotated[
+        str, Field(description="Absolute path to the diff file to unload")
+    ],
+) -> str:
+    """Remove a loaded diff session from the server cache to free memory. Unloading a path that was never loaded (or is already unloaded) succeeds with `unloaded: false`; tools auto-load the diff again on next access. Use it after finishing work on large diffs, or when the underlying file changed and you want the next call to load a fresh copy."""
+    logger.info("unload_diff: %s", os.path.basename(absolute_file_path))
+    logger.debug("unload_diff full path: %s", absolute_file_path)
+    result = tools.unload_diff(absolute_file_path=absolute_file_path)
+    return json.dumps(result, indent=2)

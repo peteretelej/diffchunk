@@ -64,6 +64,7 @@ class DiffChunk:
     parent_file: str | None = None
     sub_chunk_index: int | None = None
     file_line_counts: Dict[str, int] = field(default_factory=dict)
+    file_change_counts: Dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 class DiffSession:
@@ -103,10 +104,12 @@ class DiffSession:
 
             token_count = estimate_tokens(chunk.content)
 
-            file_details = [
-                {"path": path, "lines": lines}
-                for path, lines in chunk.file_line_counts.items()
-            ]
+            file_details = []
+            for path, lines in chunk.file_line_counts.items():
+                added, removed = chunk.file_change_counts.get(path, (0, 0))
+                file_details.append(
+                    {"path": path, "lines": lines, "added": added, "removed": removed}
+                )
 
             return ChunkInfo(
                 chunk_number=chunk.number,

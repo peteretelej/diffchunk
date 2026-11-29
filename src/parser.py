@@ -72,6 +72,21 @@ class DiffParser:
 
         return len(meaningful_changes) == 0
 
+    def count_changes(self, content: str) -> tuple[int, int]:
+        """Count added and removed body lines in diff content.
+
+        Returns (added, removed). File metadata lines (---/+++), hunk
+        headers, and context lines count toward neither total.
+        """
+        added = 0
+        removed = 0
+        for line in content.split("\n"):
+            if line.startswith("+") and not line.startswith("+++"):
+                added += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                removed += 1
+        return added, removed
+
     def is_generated_file(self, files: List[str]) -> bool:
         """Check if files are likely generated/build artifacts."""
         generated_patterns = [

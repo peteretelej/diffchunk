@@ -2,11 +2,12 @@
 
 import fnmatch
 import hashlib
+import json
 import logging
 import os
 import time
 from typing import Dict, Any, List, Optional
-from .models import DiffSession, FormatMode
+from .models import DiffSession, FormatMode, byte_size
 from .chunker import DEFAULT_MAX_CHUNK_BYTES, DiffChunker, EmptyDiffError
 from .formatter import format_chunk
 
@@ -100,6 +101,24 @@ class DiffChunkTools:
             file_key = self._get_file_key(absolute_file_path)  # Refresh after load
 
         return file_key
+
+    def _get_session(self, absolute_file_path: str) -> DiffSession:
+        """Resolve a loaded session, reloading once on a cache miss.
+
+        Single reload-on-miss implementation for the package: tools resolve
+        sessions through this accessor instead of direct sessions indexing.
+        """
+        key = self._get_file_key(absolute_file_path)
+        session = self.sessions.get(key)
+        if session is None:
+            self._load_diff_internal(absolute_file_path)
+            key = self._get_file_key(absolute_file_path)  # Refresh after load
+            session = self.sessions.get(key)
+        if session is None:
+            raise ValueError(
+                f"No diff session available for {absolute_file_path} after reload"
+            )
+        return session
 
     def _load_diff_internal(
         self,
@@ -391,6 +410,100 @@ class DiffChunkTools:
             raise ValueError(f"File '{target_file}' not found in diff content")
 
         return "\n\n".join(parts)
+
+    def get_file_diffs(
+        self,
+        absolute_file_path: str,
+        file_paths: List[str],
+        max_bytes: int = 20_000,
+    ) -> Dict[str, Any]:
+        """Extract the diffs for multiple files in one parse pass."""
+        if not isinstance(file_paths, list) or not file_paths:
+            raise ValueError("file_paths must be a non-empty list of non-empty strings")
+        for request in file_paths:
+            if not isinstance(request, str) or not request.strip():
+                raise ValueError(
+                    "file_paths must be a non-empty list of non-empty strings"
+                )
+
+        if not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+
+        session = self._get_session(absolute_file_path)
+
+        if session.empty_reason is not None:
+            return {
+                "files": [],
+                "not_found": list(file_paths),
+                "omitted": [],
+                "truncated": False,
+                "bytes": 0,
+                "empty": True,
+                "reason": session.empty_reason,
+            }
+
+        # One parse pass over the diff file serves every requested path
+        sections: Dict[str, List[str]] = {}
+        for files, content in self.chunker.parser.parse_diff_file(session.file_path):
+            sections.setdefault(files[-1], []).append(content)
+
+        all_files = list(sections.keys())
+        resolved: List[str] = []
+        not_found: List[str] = []
+        seen: set[str] = set()
+        for request in file_paths:
+            request = request.strip()
+            matches = [f for f in all_files if f == request]
+            if not matches:
+                matches = [f for f in all_files if f.lower() == request.lower()]
+            if not matches:
+                matches = [
+                    f for f in all_files if fnmatch.fnmatch(f.lower(), request.lower())
+                ]
+            if not matches:
+                not_found.append(request)
+                continue
+            for match in matches:
+                if match not in seen:
+                    seen.add(match)
+                    resolved.append(match)
+
+        # Add whole files in resolution order until the byte cap stops addition
+        files_result: List[Dict[str, Any]] = []
+        omitted: List[str] = []
+        truncated = False
+        for target in resolved:
+            diff = "\n\n".join(sections[target])
+            files_result.append(
+                {
+                    "path": target,
+                    "diff": diff,
+                    "lines": self.chunker.parser.count_lines(diff),
+                }
+            )
+            if byte_size(json.dumps(files_result)) > max_bytes:
+                files_result.pop()
+                omitted = resolved[len(files_result) :]
+                truncated = True
+                break
+
+        return {
+            "files": files_result,
+            "not_found": not_found,
+            "omitted": omitted,
+            "truncated": truncated,
+            "bytes": byte_size(json.dumps(files_result)),
+        }
+
+    def unload_diff(self, absolute_file_path: str) -> Dict[str, Any]:
+        """Remove a loaded session; a never-loaded path is a no-op success."""
+        key = self._get_file_key(absolute_file_path)
+        removed = self.sessions.pop(key, None) is not None
+        return {
+            "unloaded": removed,
+            "file_path": absolute_file_path,
+            "remaining_sessions": len(self.sessions),
+        }
 
     def get_current_overview(self) -> Dict[str, Any]:
         """Get overview of all loaded diffs."""

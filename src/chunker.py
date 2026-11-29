@@ -58,6 +58,7 @@ class DiffChunker:
         current_chunk_bytes = 0
         current_chunk_files: List[str] = []
         current_chunk_file_line_counts: Dict[str, int] = {}
+        current_chunk_file_changes: Dict[str, tuple[int, int]] = {}
 
         try:
             file_changes = list(self.parser.parse_diff_file(session.file_path))
@@ -93,6 +94,7 @@ class DiffChunker:
 
             content_lines = self.parser.count_lines(content)
             content_bytes = byte_size(content)
+            file_added, file_removed = self.parser.count_changes(content)
 
             # Use the b/ path (last file) as the canonical name
             file_name = files[-1]
@@ -108,6 +110,7 @@ class DiffChunker:
                         current_chunk_files,
                         current_chunk_lines,
                         file_line_counts=current_chunk_file_line_counts,
+                        file_changes=current_chunk_file_changes,
                     )
                     chunk_number += 1
                     current_chunk_content = []
@@ -115,6 +118,7 @@ class DiffChunker:
                     current_chunk_lines = 0
                     current_chunk_bytes = 0
                     current_chunk_file_line_counts = {}
+                    current_chunk_file_changes = {}
 
                 # Split the large file
                 file_chunks = self._split_large_file(
@@ -126,6 +130,8 @@ class DiffChunker:
                     file_chunks, 1
                 ):
                     sub_file_line_counts = {file_name: sub_lines}
+                    sub_added, sub_removed = self.parser.count_changes(sub_content)
+                    sub_file_changes = {file_name: (sub_added, sub_removed)}
                     self._save_chunk(
                         session,
                         chunk_number,
@@ -135,6 +141,7 @@ class DiffChunker:
                         parent_file=parent_file,
                         sub_chunk_index=sub_index if len(file_chunks) > 1 else None,
                         file_line_counts=sub_file_line_counts,
+                        file_changes=sub_file_changes,
                     )
                     chunk_number += 1
             else:
@@ -156,6 +163,7 @@ class DiffChunker:
                         current_chunk_files,
                         current_chunk_lines,
                         file_line_counts=current_chunk_file_line_counts,
+                        file_changes=current_chunk_file_changes,
                     )
 
                     # Start new chunk
@@ -165,6 +173,7 @@ class DiffChunker:
                     current_chunk_lines = 0
                     current_chunk_bytes = 0
                     current_chunk_file_line_counts = {}
+                    current_chunk_file_changes = {}
 
                 # Add to current chunk
                 current_chunk_content.append(content)
@@ -172,6 +181,13 @@ class DiffChunker:
                 current_chunk_lines += content_lines
                 current_chunk_bytes += content_bytes
                 current_chunk_file_line_counts[file_name] = content_lines
+                prev_added, prev_removed = current_chunk_file_changes.get(
+                    file_name, (0, 0)
+                )
+                current_chunk_file_changes[file_name] = (
+                    prev_added + file_added,
+                    prev_removed + file_removed,
+                )
 
         # Save final chunk if it has content
         if current_chunk_content:
@@ -182,6 +198,7 @@ class DiffChunker:
                 current_chunk_files,
                 current_chunk_lines,
                 file_line_counts=current_chunk_file_line_counts,
+                file_changes=current_chunk_file_changes,
             )
 
         # Update session statistics
@@ -204,6 +221,7 @@ class DiffChunker:
         parent_file: str | None = None,
         sub_chunk_index: int | None = None,
         file_line_counts: Dict[str, int] | None = None,
+        file_changes: Dict[str, tuple[int, int]] | None = None,
     ) -> None:
         """Save a chunk to the session."""
         # Remove duplicates from files while preserving order
@@ -222,6 +240,7 @@ class DiffChunker:
             parent_file=parent_file,
             sub_chunk_index=sub_chunk_index,
             file_line_counts=file_line_counts or {},
+            file_change_counts=file_changes or {},
         )
 
         session.add_chunk(chunk)

@@ -14,13 +14,15 @@ Large diffs exceed LLM context limits and waste tokens on irrelevant changes. A 
 
 ## Solution
 
-MCP server with 5 navigation tools:
+MCP server with 7 navigation tools:
 
 - `load_diff` - Parse diff file with custom settings (optional)
 - `list_chunks` - Show chunk overview with file mappings and per-file line counts (auto-loads)
 - `get_chunk` - Retrieve specific chunk content (auto-loads)
 - `find_chunks_for_files` - Locate chunks by file patterns (auto-loads)
 - `get_file_diff` - Extract the complete diff for a single file (auto-loads)
+- `get_file_diffs` - Extract diffs for multiple files in one call (auto-loads)
+- `unload_diff` - Remove a loaded diff from memory
 
 ## Setup
 
@@ -88,12 +90,12 @@ Create temporary diff files and tracking files as needed and clean up after anal
 When you ask your AI assistant to analyze changes, it uses diffchunk's tools strategically:
 
 1. **Creates the diff file** (e.g., `git diff main..develop > /tmp/changes.diff`) based on your question
-2. **Uses `list_chunks`** to get an overview of the diff structure and total scope, including per-file line counts via `file_details`
+2. **Uses `list_chunks`** to get an overview of the diff structure and total scope, including per-file line counts (with added/removed splits) via `file_details`
 3. **Uses `find_chunks_for_files`** to locate relevant sections when you ask about specific file types
-4. **Uses `get_file_diff`** to fetch the complete diff for one specific file without loading an entire chunk
+4. **Uses `get_file_diffs`** to fetch the diffs for several files in one call, or `get_file_diff` for one specific file, without loading an entire chunk
 5. **Uses `get_chunk`** to examine specific sections without loading the entire diff into context
 6. **Tracks progress systematically** through large changesets, analyzing chunk by chunk
-7. **Cleans up temporary files** after completing the analysis
+7. **Uses `unload_diff`** to release loaded diffs when finished, and **cleans up temporary files** after completing the analysis
 
 This lets your AI assistant handle massive diffs that would normally crash other tools, while providing thorough analysis without losing context.
 
@@ -105,7 +107,7 @@ This lets your AI assistant handle massive diffs that would normally crash other
 list_chunks("/tmp/changes.diff")
 # -> 5 chunks across 12 files, 3,847 total lines, ~15,420 tokens
 # Each chunk includes token_count and file_details with per-file line counts
-# Response includes total_token_count for context-budget planning
+# plus added/removed splits; the response includes total_token_count
 ```
 
 **Target specific files:**
@@ -127,6 +129,27 @@ get_file_diff("/tmp/changes.diff", "src/main.py")
 # Glob patterns work when they match exactly one file
 get_file_diff("/tmp/changes.diff", "*.config")
 # → Complete diff for the single matching config file
+```
+
+**Batch file diffs:**
+
+```python
+get_file_diffs("/tmp/changes.diff", ["src/main.py", "*.config", "tests/*"])
+# → {"files": [{"path": ..., "diff": ..., "lines": ...}, ...],
+#    "not_found": [...], "omitted": [...], "truncated": false, "bytes": 12345}
+# One parse pass serves the whole batch; globs may match multiple files and
+# duplicates are returned once. Files are returned whole - when the byte cap
+# (max_bytes, default 20000) stops addition, `omitted` names the dropped
+# files and `truncated` is true.
+```
+
+**Freeing memory:**
+
+```python
+unload_diff("/tmp/changes.diff")
+# → {"unloaded": true, "file_path": "/tmp/changes.diff", "remaining_sessions": 0}
+# Unloading a path that was never loaded succeeds with "unloaded": false;
+# tools auto-load the diff again on next access.
 ```
 
 **Systematic analysis:**
@@ -151,8 +174,11 @@ get_chunk("/tmp/changes.diff", 2)
 Tools auto-load with optimized settings:
 
 - `max_chunk_lines`: 1000
+- `max_chunk_bytes`: 12000 (env `DIFFCHUNK_MAX_CHUNK_BYTES`)
 - `skip_trivial`: true (whitespace-only)
 - `skip_generated`: true (lock files, build artifacts)
+
+`get_chunk` output is additionally capped at 19,000 bytes (env `DIFFCHUNK_MAX_OUTPUT_BYTES`) with an inline `[TRUNCATED]` marker.
 
 ### Custom Settings
 
@@ -180,6 +206,10 @@ load_diff("/tmp/empty.diff")
 
 list_chunks("/tmp/empty.diff")
 # → {"chunks": [], "total_token_count": 0, "empty": true, "reason": "..."}
+
+get_file_diffs("/tmp/empty.diff", ["src/main.py"])
+# → {"files": [], "not_found": ["src/main.py"], "omitted": [],
+#    "truncated": false, "bytes": 0, "empty": true, "reason": "..."}
 ```
 
 `get_chunk` and `get_file_diff` on an empty session raise a clear error naming the situation ("the diff is empty or all changes were filtered out") instead of the generic not-found message. Non-empty diffs behave exactly as before and never carry the `empty` or `reason` fields.

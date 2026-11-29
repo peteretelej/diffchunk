@@ -1,0 +1,317 @@
+"""Tests for get_file_diffs, unload_diff, the shared session accessor, and per-file added/removed counts."""
+
+import json
+
+import pytest
+
+from src.tools import DiffChunkTools
+
+HEADER = (
+    "diff --git a/file.txt b/file.txt\n"
+    "index abc123..def456 100644\n"
+    "--- a/file.txt\n"
+    "+++ b/file.txt\n"
+)
+
+# Hand-computed stats:
+#   src/main.py:    added 3, removed 2, 13 non-empty lines
+#   src/Utils.py:   added 1, removed 1, 8 non-empty lines
+#   docs/readme.md: added 1, removed 0, 7 non-empty lines
+BATCH_DIFF = """\
+diff --git a/src/main.py b/src/main.py
+index 1111111..2222222 100644
+--- a/src/main.py
++++ b/src/main.py
+@@ -1,3 +1,3 @@
+ context line
++added line one
++added line two
+-removed line one
+-removed line two
+@@ -10,1 +11,2 @@
++added line three
+ context after
+diff --git a/src/Utils.py b/src/Utils.py
+index 3333333..4444444 100644
+--- a/src/Utils.py
++++ b/src/Utils.py
+@@ -1,2 +1,2 @@
+-old line a
++new line a
+ context keep
+diff --git a/docs/readme.md b/docs/readme.md
+index 5555555..6666666 100644
+--- a/docs/readme.md
++++ b/docs/readme.md
+@@ -1,1 +1,2 @@
++doc addition
+ doc context
+"""
+
+LAST_LINES = {
+    "src/main.py": " context after",
+    "src/Utils.py": " context keep",
+    "docs/readme.md": " doc context",
+}
+
+
+def write_diff(tmp_path, name, body):
+    path = tmp_path / name
+    path.write_text(body, encoding="utf-8")
+    return str(path)
+
+
+@pytest.fixture
+def tools():
+    return DiffChunkTools()
+
+
+@pytest.fixture
+def batch_diff_path(tmp_path):
+    path = tmp_path / "batch.diff"
+    path.write_text(BATCH_DIFF, encoding="utf-8")
+    return str(path)
+
+
+class TestBatchResolution:
+    def test_exact_path_joins_multiple_hunks(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["src/main.py"])
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        files = result["files"]
+        assert [f["path"] for f in files] == ["src/main.py"]
+        diff = files[0]["diff"]
+        assert diff.startswith("diff --git a/src/main.py b/src/main.py")
+        assert "@@ -1,3 +1,3 @@" in diff
+        assert "@@ -10,1 +11,2 @@" in diff
+        assert "src/Utils.py" not in diff
+        assert files[0]["lines"] == 13
+
+    def test_case_insensitive_match(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["SRC/UTILS.PY"])
+
+        assert [f["path"] for f in result["files"]] == ["src/Utils.py"]
+        assert result["not_found"] == []
+
+    def test_glob_single_match(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["*.md"])
+
+        assert [f["path"] for f in result["files"]] == ["docs/readme.md"]
+
+    def test_glob_multi_match(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["src/*"])
+
+        assert [f["path"] for f in result["files"]] == [
+            "src/main.py",
+            "src/Utils.py",
+        ]
+
+    def test_order_requested_and_dedupe(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(
+            batch_diff_path, ["docs/readme.md", "SRC/MAIN.PY", "*.md", "src/*"]
+        )
+
+        paths = [f["path"] for f in result["files"]]
+        assert paths == ["docs/readme.md", "src/main.py", "src/Utils.py"]
+        assert len(paths) == len(set(paths))
+
+    def test_single_parse_pass_for_whole_batch(
+        self, tools, batch_diff_path, monkeypatch
+    ):
+        """One parse_diff_file call serves the entire batch."""
+        tools.load_diff(batch_diff_path)
+        calls = []
+        original = tools.chunker.parser.parse_diff_file
+
+        def counting(path):
+            calls.append(path)
+            return original(path)
+
+        monkeypatch.setattr(tools.chunker.parser, "parse_diff_file", counting)
+
+        tools.get_file_diffs(
+            batch_diff_path, ["src/main.py", "src/Utils.py", "docs/readme.md"]
+        )
+
+        assert len(calls) == 1
+
+
+class TestBatchValidation:
+    def test_empty_file_paths_rejected(self, tools, batch_diff_path):
+        with pytest.raises(ValueError, match="non-empty list"):
+            tools.get_file_diffs(batch_diff_path, [])
+
+    def test_non_list_file_paths_rejected(self, tools, batch_diff_path):
+        with pytest.raises(ValueError, match="non-empty list"):
+            tools.get_file_diffs(batch_diff_path, "src/main.py")
+
+    def test_empty_string_entry_rejected(self, tools, batch_diff_path):
+        with pytest.raises(ValueError, match="non-empty strings"):
+            tools.get_file_diffs(batch_diff_path, ["src/main.py", ""])
+
+    def test_invalid_max_bytes_rejected(self, tools, batch_diff_path):
+        with pytest.raises(ValueError, match="max_bytes must be a positive integer"):
+            tools.get_file_diffs(batch_diff_path, ["src/main.py"], max_bytes=0)
+
+
+class TestBatchNotFoundAndCap:
+    def test_not_found_paths_reported(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["src/main.py", "missing.py"])
+
+        assert result["not_found"] == ["missing.py"]
+        assert [f["path"] for f in result["files"]] == ["src/main.py"]
+        assert result["truncated"] is False
+
+    def test_byte_cap_omits_whole_files(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["*"], max_bytes=400)
+
+        assert result["truncated"] is True
+        assert result["bytes"] <= 400
+        included = [f["path"] for f in result["files"]]
+        assert len(included) >= 1
+        # Dropped files are named honestly, in resolution order
+        assert result["omitted"] == [
+            p
+            for p in ["src/main.py", "src/Utils.py", "docs/readme.md"]
+            if p not in included
+        ]
+        # File granularity: every included diff is complete, never cut mid-content
+        for entry in result["files"]:
+            assert entry["diff"].startswith("diff --git ")
+            assert entry["diff"].endswith(LAST_LINES[entry["path"]])
+
+    def test_default_cap_fits_all(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(
+            batch_diff_path, ["src/main.py", "src/Utils.py", "docs/readme.md"]
+        )
+
+        assert result["truncated"] is False
+        assert result["omitted"] == []
+        assert len(result["files"]) == 3
+
+    def test_bytes_matches_payload(self, tools, batch_diff_path):
+        result = tools.get_file_diffs(batch_diff_path, ["src/main.py"])
+
+        assert result["bytes"] == len(json.dumps(result["files"]).encode("utf-8"))
+
+
+class TestUnload:
+    def test_unload_loaded_session(self, tools, batch_diff_path):
+        tools.load_diff(batch_diff_path)
+        assert len(tools.sessions) == 1
+
+        result = tools.unload_diff(batch_diff_path)
+
+        assert result["unloaded"] is True
+        assert result["remaining_sessions"] == 0
+        assert len(tools.sessions) == 0
+
+    def test_unload_never_loaded_is_success(self, tools, batch_diff_path):
+        result = tools.unload_diff(batch_diff_path)
+
+        assert result["unloaded"] is False
+        assert result["remaining_sessions"] == 0
+
+    def test_unload_then_auto_reload(self, tools, batch_diff_path):
+        tools.load_diff(batch_diff_path)
+        tools.unload_diff(batch_diff_path)
+
+        result = tools.get_file_diffs(batch_diff_path, ["src/main.py"])
+
+        assert [f["path"] for f in result["files"]] == ["src/main.py"]
+        assert tools.unload_diff(batch_diff_path)["unloaded"] is True
+
+
+class TestAccessorReloadOnMiss:
+    def test_reload_on_divergent_key(self, tools, batch_diff_path, monkeypatch):
+        """A diverged cache key reloads through the accessor instead of raising."""
+        tools.load_diff(batch_diff_path)
+        monkeypatch.setattr(tools, "_get_file_key", lambda p: "divergent-key")
+
+        result = tools.get_file_diffs(batch_diff_path, ["src/main.py"])
+
+        assert [f["path"] for f in result["files"]] == ["src/main.py"]
+        assert "divergent-key" in tools.sessions
+
+    def test_persistent_miss_raises_sanitized_error(
+        self, tools, batch_diff_path, monkeypatch
+    ):
+        """A key that never matches raises ValueError naming the file path."""
+        tools.load_diff(batch_diff_path)
+        calls = {"n": 0}
+
+        def alternating(path):
+            calls["n"] += 1
+            return f"key-{calls['n']}"
+
+        monkeypatch.setattr(tools, "_get_file_key", alternating)
+
+        with pytest.raises(ValueError, match=batch_diff_path):
+            tools._get_session(batch_diff_path)
+
+
+class TestFileChangeCounts:
+    def test_file_details_added_removed_counts(self, tools, batch_diff_path):
+        tools.load_diff(batch_diff_path)
+        chunks = tools.list_chunks(batch_diff_path)["chunks"]
+
+        assert len(chunks) == 1
+        details = {d["path"]: d for d in chunks[0]["file_details"]}
+        assert details["src/main.py"] == {
+            "path": "src/main.py",
+            "lines": 13,
+            "added": 3,
+            "removed": 2,
+        }
+        assert details["src/Utils.py"] == {
+            "path": "src/Utils.py",
+            "lines": 8,
+            "added": 1,
+            "removed": 1,
+        }
+        assert details["docs/readme.md"] == {
+            "path": "docs/readme.md",
+            "lines": 7,
+            "added": 1,
+            "removed": 0,
+        }
+
+    def test_split_sub_chunks_carry_added_removed(self, tools, tmp_path):
+        """Split sub-chunks count +/- per hunk; headers never count."""
+        body = (
+            "@@ -1,1 +1,6 @@\n"
+            + "\n".join(f"+add {'x' * 55}" for _ in range(5))
+            + "\n keep\n"
+            + "@@ -20,1 +21,6 @@\n"
+            + "\n".join(f"+more {'y' * 53}" for _ in range(5))
+            + "\n keep\n"
+        )
+        path = write_diff(tmp_path, "big.diff", HEADER + body)
+
+        tools.load_diff(path, max_chunk_bytes=500)
+        chunks = tools.list_chunks(path)["chunks"]
+
+        assert len(chunks) >= 2
+        for chunk in chunks:
+            details = chunk["file_details"]
+            assert len(details) == 1
+            assert details[0]["path"] == "file.txt"
+            assert details[0]["added"] == 5
+            assert details[0]["removed"] == 0
+
+
+class TestEmptySessionBatch:
+    def test_batch_on_empty_session(self, tmp_path):
+        path = tmp_path / "empty.diff"
+        path.write_text("", encoding="utf-8")
+
+        result = DiffChunkTools().get_file_diffs(str(path), ["a.py", "b.py"])
+
+        assert result["files"] == []
+        assert result["not_found"] == ["a.py", "b.py"]
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        assert result["empty"] is True
+        assert "no changes" in result["reason"]
