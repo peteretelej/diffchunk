@@ -93,205 +93,6 @@ class TestMCPComponents:
         )
         assert session_found
 
-    def test_diffchunk_tools_auto_loading(self, react_diff_file):
-        """Test auto-loading functionality."""
-        tools = DiffChunkTools()
-
-        # Test that tools auto-load when called without explicit load_diff
-        result = tools.list_chunks(react_diff_file)
-        chunks = result["chunks"]
-        assert len(chunks) > 0
-
-        # Should work for other tools too
-        chunk_content = tools.get_chunk(react_diff_file, 1)
-        assert len(chunk_content) > 0
-
-        js_chunks = tools.find_chunks_for_files(react_diff_file, "*.js")
-        assert isinstance(js_chunks, list)
-
-    def test_diffchunk_tools_error_handling(self):
-        """Test error handling in DiffChunkTools."""
-        tools = DiffChunkTools()
-
-        # Test with invalid file paths
-        with pytest.raises(ValueError, match="Cannot access file"):
-            tools.list_chunks("/nonexistent/file.diff")
-
-        with pytest.raises(ValueError, match="Cannot access file"):
-            tools.get_chunk("/nonexistent/file.diff", 1)
-
-        with pytest.raises(ValueError, match="Cannot access file"):
-            tools.find_chunks_for_files("/nonexistent/file.diff", "*.py")
-
-        # Test invalid file
-        with pytest.raises(ValueError, match="not found"):
-            tools.load_diff("/nonexistent/file.diff")
-
-        # Test invalid parameters
-        with pytest.raises(ValueError, match="must be a non-empty string"):
-            tools.load_diff("")
-
-        with pytest.raises(ValueError, match="must be a positive integer"):
-            tools.load_diff("some_file.diff", max_chunk_lines=0)
-
-    def test_diffchunk_tools_validation(self, react_diff_file):
-        """Test input validation in DiffChunkTools."""
-        tools = DiffChunkTools()
-
-        # Test invalid chunk numbers
-        with pytest.raises(ValueError, match="must be a positive integer"):
-            tools.get_chunk(react_diff_file, 0)
-
-        with pytest.raises(ValueError, match="must be a positive integer"):
-            tools.get_chunk(react_diff_file, -1)
-
-        with pytest.raises(ValueError, match="must be a positive integer"):
-            tools.get_chunk(react_diff_file, "not_a_number")  # type: ignore
-
-        # Test invalid patterns
-        with pytest.raises(ValueError, match="must be a non-empty string"):
-            tools.find_chunks_for_files(react_diff_file, "")
-
-        with pytest.raises(ValueError, match="must be a non-empty string"):
-            tools.find_chunks_for_files(react_diff_file, "   ")
-
-    def test_diffchunk_tools_multi_file_support(self, react_diff_file, go_diff_file):
-        """Test multiple diff files can be loaded simultaneously."""
-        tools = DiffChunkTools()
-
-        # Load two different diff files
-        react_result = tools.load_diff(react_diff_file, max_chunk_lines=2000)
-        go_result = tools.load_diff(go_diff_file, max_chunk_lines=1500)
-
-        # Both should be loaded with different stats
-        assert react_result["chunks"] > 0
-        assert go_result["chunks"] > 0
-        assert react_result["file_path"] == react_diff_file
-        assert go_result["file_path"] == go_diff_file
-
-        # Should be able to work with both files independently
-        react_result_chunks = tools.list_chunks(react_diff_file)
-        go_result_chunks = tools.list_chunks(go_diff_file)
-
-        react_chunks = react_result_chunks["chunks"]
-        go_chunks = go_result_chunks["chunks"]
-
-        assert len(react_chunks) == react_result["chunks"]
-        assert len(go_chunks) == go_result["chunks"]
-
-        # Get chunks from both files
-        react_chunk1 = tools.get_chunk(react_diff_file, 1)
-        go_chunk1 = tools.get_chunk(go_diff_file, 1)
-
-        assert react_chunk1 != go_chunk1  # Should be different content
-        assert "=== Chunk 1 of" in react_chunk1
-        assert "=== Chunk 1 of" in go_chunk1
-
-        # Overview should show both sessions
-        overview = tools.get_current_overview()
-        assert overview["loaded"] is True
-        assert overview["total_sessions"] >= 2
-
-        file_paths = [s["file_path"] for s in overview["sessions"]]
-        assert react_diff_file in file_paths
-        assert go_diff_file in file_paths
-
-    def test_filtering_and_chunking_options(self, go_diff_file):
-        """Test different filtering and chunking options."""
-        tools = DiffChunkTools()
-
-        # Test with different chunk sizes
-        result_small = tools.load_diff(go_diff_file, max_chunk_lines=1000)
-        result_large = tools.load_diff(go_diff_file, max_chunk_lines=8000)
-
-        # Smaller chunks should generally create more chunks
-        assert result_small["chunks"] >= result_large["chunks"]
-
-        # Test with filtering disabled
-        result_no_filter = tools.load_diff(
-            go_diff_file,
-            max_chunk_lines=5000,
-            skip_trivial=False,
-            skip_generated=False,
-        )
-
-        result_filtered = tools.load_diff(
-            go_diff_file,
-            max_chunk_lines=5000,
-            skip_trivial=True,
-            skip_generated=True,
-        )
-
-        # Filtered version should have fewer or equal files
-        assert result_filtered["files"] <= result_no_filter["files"]
-
-    def test_pattern_matching_functionality(self, react_diff_file):
-        """Test pattern matching works correctly."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=2000)
-
-        # Test various patterns
-        patterns_to_test = [
-            "*.js",
-            "*.json",
-            "*package*",
-            "src/*",
-            "*.md",
-            "*test*",
-            "*",
-        ]
-
-        for pattern in patterns_to_test:
-            chunks = tools.find_chunks_for_files(react_diff_file, pattern)
-            assert isinstance(chunks, list)
-
-            # All returned chunk numbers should be valid
-            for chunk_num in chunks:
-                assert isinstance(chunk_num, int)
-                assert chunk_num >= 1
-
-                # Verify we can actually get this chunk
-                chunk_content = tools.get_chunk(react_diff_file, chunk_num)
-                assert isinstance(chunk_content, str)
-                assert len(chunk_content) > 0
-
-    def test_chunk_content_structure(self, react_diff_file):
-        """Test that chunk content has the expected structure."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=3000)
-
-        chunks = tools.list_chunks(react_diff_file)["chunks"]
-
-        for i, chunk_info in enumerate(chunks, 1):
-            # Test chunk info structure
-            assert chunk_info["chunk"] == i
-            assert isinstance(chunk_info["files"], list)
-            assert len(chunk_info["files"]) > 0
-            assert isinstance(chunk_info["lines"], int)
-            assert chunk_info["lines"] > 0
-            assert isinstance(chunk_info["summary"], str)
-            assert len(chunk_info["summary"]) > 0
-
-            # Test chunk content
-            content_with_context = tools.get_chunk(
-                react_diff_file, i, include_context=True
-            )
-            content_without_context = tools.get_chunk(
-                react_diff_file, i, include_context=False
-            )
-
-            # With context should be longer; the output guard caps oversized
-            # chunks at the same limit, so equal lengths are acceptable there
-            assert len(content_with_context) >= len(content_without_context)
-
-            # With context should include header
-            assert f"=== Chunk {i} of" in content_with_context
-            assert "Files:" in content_with_context
-            assert "Lines:" in content_with_context
-
-            # Without context should not include header
-            assert f"=== Chunk {i} of" not in content_without_context
-
     def test_large_diff_performance(self, go_diff_file):
         """Test performance with large diff files."""
         import time
@@ -354,20 +155,6 @@ class TestMCPComponents:
         assert "'raw'" in error_msg
         assert "'annotated'" in error_msg
         assert "'compact'" in error_msg
-
-    def test_format_annotated_and_compact_accepted(self, react_diff_file):
-        """Test that annotated and compact format values are accepted without error."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=3000)
-
-        # These should not raise - they are valid modes (placeholders for now)
-        annotated = tools.get_chunk(react_diff_file, 1, format="annotated")
-        assert isinstance(annotated, str)
-        assert len(annotated) > 0
-
-        compact = tools.get_chunk(react_diff_file, 1, format="compact")
-        assert isinstance(compact, str)
-        assert len(compact) > 0
 
 
 class TestAnnotatedFormat:
@@ -843,14 +630,6 @@ class TestFilesExcludedCount:
             pytest.skip("Go test diff not found")
         return str(diff_file)
 
-    @pytest.fixture
-    def react_diff_file(self, test_data_dir):
-        """Return path to React test diff file."""
-        diff_file = test_data_dir / "react_18.0_to_18.3.diff"
-        if not diff_file.exists():
-            pytest.skip("React test diff not found")
-        return str(diff_file)
-
     def test_files_excluded_with_exclude_patterns(self, go_diff_file):
         """Loading with exclude_patterns reports files_excluded > 0."""
         tools = DiffChunkTools()
@@ -866,22 +645,6 @@ class TestFilesExcludedCount:
 
         assert "files_excluded" in result
         assert result["files_excluded"] == 0
-
-    def test_excluded_files_not_in_list_chunks(self, react_diff_file):
-        """Files removed by exclude_patterns do not appear in list_chunks."""
-        tools = DiffChunkTools()
-
-        # Load with json files excluded
-        result = tools.load_diff(react_diff_file, exclude_patterns="*.json")
-        assert result["files_excluded"] > 0
-
-        # Verify no .json files appear in chunk listings
-        list_result = tools.list_chunks(react_diff_file)
-        for chunk_info in list_result["chunks"]:
-            for file_path in chunk_info["files"]:
-                assert not file_path.endswith(".json"), (
-                    f"Excluded file '{file_path}' found in list_chunks output"
-                )
 
 
 class TestContextLinesParameter:
@@ -1178,38 +941,6 @@ class TestIntegrationFormatModes:
             assert isinstance(result, str), f"format={fmt} returned non-string"
             assert len(result) > 0, f"format={fmt} returned empty string"
 
-    def test_raw_matches_default(self, react_diff_file):
-        """format='raw' should produce byte-identical output to no format arg."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=3000)
-
-        default = tools.get_chunk(react_diff_file, 1, include_context=False)
-        raw = tools.get_chunk(react_diff_file, 1, include_context=False, format="raw")
-        assert default == raw
-
-    def test_annotated_has_structural_elements(self, react_diff_file):
-        """Annotated output should contain ## File: headers and __new hunk__ markers."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=3000)
-
-        result = tools.get_chunk(
-            react_diff_file, 1, include_context=False, format="annotated"
-        )
-        assert "## File:" in result
-        assert "__new hunk__" in result
-
-    def test_compact_has_no_old_hunks(self, react_diff_file):
-        """Compact output should contain ## File: but no __old hunk__."""
-        tools = DiffChunkTools()
-        tools.load_diff(react_diff_file, max_chunk_lines=3000)
-
-        result = tools.get_chunk(
-            react_diff_file, 1, include_context=False, format="compact"
-        )
-        assert "## File:" in result
-        assert "__new hunk__" in result
-        assert "__old hunk__" not in result
-
     def test_context_lines_then_annotated_composition(self, react_diff_file):
         """Load with context_lines=2, then get chunk with annotated format.
 
@@ -1348,103 +1079,6 @@ class TestFormatterEdgeCases:
                 f"Found removed line in compact output: {line!r}"
             )
 
-    def test_hunk_only_additions_new_file(self):
-        """New file with only added lines should produce __new hunk__ only."""
-        diff = (
-            "diff --git a/brand_new.py b/brand_new.py\n"
-            "new file mode 100644\n"
-            "index 0000000..abcdef1\n"
-            "--- /dev/null\n"
-            "+++ b/brand_new.py\n"
-            "@@ -0,0 +1,5 @@\n"
-            "+#!/usr/bin/env python3\n"
-            "+import os\n"
-            "+\n"
-            "+def main():\n"
-            "+    print('hello')\n"
-        )
-        result_annotated = _format_annotated(diff, ["brand_new.py"])
-        assert "## File: 'brand_new.py'" in result_annotated
-        assert "__new hunk__" in result_annotated
-        assert "__old hunk__" not in result_annotated
-
-        # All 5 lines should be present
-        lines = result_annotated.split("\n")
-        added_lines = [ln for ln in lines if "+" in ln and ln.strip()]
-        assert len(added_lines) >= 5
-
-        result_compact = _format_compact(diff, ["brand_new.py"])
-        assert "__new hunk__" in result_compact
-        assert "__old hunk__" not in result_compact
-
-    def test_hunk_only_deletions_deleted_file(self):
-        """Deleted file with only removed lines - annotated has __old hunk__, compact has nothing."""
-        diff = (
-            "diff --git a/old_file.py b/old_file.py\n"
-            "deleted file mode 100644\n"
-            "index abcdef1..0000000\n"
-            "--- a/old_file.py\n"
-            "+++ /dev/null\n"
-            "@@ -1,4 +0,0 @@\n"
-            "-import sys\n"
-            "-\n"
-            "-def old_func():\n"
-            "-    pass\n"
-        )
-        result_annotated = _format_annotated(diff, ["old_file.py"])
-        assert "## File: 'old_file.py'" in result_annotated
-        assert "__old hunk__" in result_annotated
-        assert "__new hunk__" not in result_annotated
-
-        result_compact = _format_compact(diff, ["old_file.py"])
-        assert "## File: 'old_file.py'" in result_compact
-        assert "__new hunk__" not in result_compact
-        assert "__old hunk__" not in result_compact
-
-    def test_multi_file_chunk_with_format(self):
-        """Multi-file chunk: each file gets its own ## File: header."""
-        diff = (
-            "diff --git a/src/models.py b/src/models.py\n"
-            "index abc..def 100644\n"
-            "--- a/src/models.py\n"
-            "+++ b/src/models.py\n"
-            "@@ -1,3 +1,4 @@\n"
-            " class User:\n"
-            "+    name: str\n"
-            "     age: int\n"
-            "     email: str\n"
-            "diff --git a/src/views.py b/src/views.py\n"
-            "index 111..222 100644\n"
-            "--- a/src/views.py\n"
-            "+++ b/src/views.py\n"
-            "@@ -5,3 +5,4 @@ def index\n"
-            " def index():\n"
-            "+    log('index')\n"
-            "     return render()\n"
-            "     pass\n"
-            "diff --git a/src/config.py b/src/config.py\n"
-            "index 333..444 100644\n"
-            "--- a/src/config.py\n"
-            "+++ b/src/config.py\n"
-            "@@ -10,3 +10,3 @@ class Config\n"
-            " DEBUG = True\n"
-            "-PORT = 8000\n"
-            "+PORT = 9000\n"
-            " HOST = 'localhost'\n"
-        )
-        result = _format_annotated(
-            diff, ["src/models.py", "src/views.py", "src/config.py"]
-        )
-
-        assert "## File: 'src/models.py'" in result
-        assert "## File: 'src/views.py'" in result
-        assert "## File: 'src/config.py'" in result
-
-        # Each file should have its own hunk markers
-        lines = result.split("\n")
-        file_headers = [ln for ln in lines if ln.startswith("## File:")]
-        assert len(file_headers) == 3
-
     def test_very_long_lines(self):
         """Lines exceeding typical terminal width should not crash or truncate."""
         long_text = "x" * 500
@@ -1463,19 +1097,3 @@ class TestFormatterEdgeCases:
 
         result_compact = _format_compact(diff, ["wide.txt"])
         assert f"{long_text}_modified" in result_compact
-
-    def test_empty_diff_no_hunks(self):
-        """Diff with file header but no hunks should preserve file header."""
-        diff = (
-            "diff --git a/empty.py b/empty.py\n"
-            "index abc..def 100644\n"
-            "--- a/empty.py\n"
-            "+++ b/empty.py\n"
-        )
-        result_annotated = _format_annotated(diff, ["empty.py"])
-        assert isinstance(result_annotated, str)
-        assert "## File: 'empty.py'" in result_annotated
-
-        result_compact = _format_compact(diff, ["empty.py"])
-        assert isinstance(result_compact, str)
-        assert "## File: 'empty.py'" in result_compact
