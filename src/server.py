@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import sys
-from typing import Annotated, Optional
+from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -38,7 +38,7 @@ def load_diff(
         int, Field(description="Maximum lines per chunk")
     ] = 1000,
     max_chunk_bytes: Annotated[
-        Optional[int],
+        int | None,
         Field(
             description="Maximum UTF-8 bytes per chunk (default: 12000, env DIFFCHUNK_MAX_CHUNK_BYTES)"
         ),
@@ -50,15 +50,15 @@ def load_diff(
         bool, Field(description="Skip generated files and build artifacts")
     ] = True,
     include_patterns: Annotated[
-        Optional[str],
+        str | None,
         Field(description="Comma-separated glob patterns for files to include"),
     ] = None,
     exclude_patterns: Annotated[
-        Optional[str],
+        str | None,
         Field(description="Comma-separated glob patterns for files to exclude"),
     ] = None,
     context_lines: Annotated[
-        Optional[int],
+        int | None,
         Field(
             description="Number of context lines around each change (default: keep all from diff file)"
         ),

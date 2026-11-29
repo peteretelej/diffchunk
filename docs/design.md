@@ -160,10 +160,15 @@ class DiffChunk:
     content: str
     files: List[str]
     line_count: int
-    parent_file: str | None = None        # For large file sub-chunks
-    sub_chunk_index: int | None = None    # Sub-chunk position
-    file_line_counts: Dict[str, int] = field(default_factory=dict)  # Per-file line counts
-    file_change_counts: Dict[str, tuple[int, int]] = field(default_factory=dict)  # Per-file (added, removed)
+    parent_file: str | None = None  # For large file sub-chunks
+    sub_chunk_index: int | None = None  # Sub-chunk position
+    file_line_counts: Dict[str, int] = field(
+        default_factory=dict
+    )  # Per-file line counts
+    file_change_counts: Dict[str, tuple[int, int]] = field(
+        default_factory=dict
+    )  # Per-file (added, removed)
+
 
 @dataclass
 class ChunkInfo:
@@ -171,17 +176,21 @@ class ChunkInfo:
     files: List[str]
     line_count: int
     summary: str
-    token_count: int = 0                                        # Estimated token count (len(content) // 4)
+    token_count: int = 0  # Estimated token count (len(content) // 4)
     parent_file: str | None = None
     sub_chunk_index: int | None = None
-    file_details: List[Dict[str, Any]] = field(default_factory=list)  # [{"path": str, "lines": int, "added": int, "removed": int}]
+    file_details: List[Dict[str, Any]] = field(
+        default_factory=list
+    )  # [{"path": str, "lines": int, "added": int, "removed": int}]
 
-@dataclass 
+
+@dataclass
 class DiffSession:
     file_path: str
     chunks: List[DiffChunk]
     file_to_chunks: Dict[str, List[int]]  # file_path -> chunk_numbers
     stats: DiffStats
+
 
 @dataclass
 class DiffStats:
@@ -250,9 +259,9 @@ src/
 
 ```python
 class FormatMode(str, Enum):
-    RAW = "raw"          # Default - unmodified diff output
+    RAW = "raw"  # Default - unmodified diff output
     ANNOTATED = "annotated"  # Structured with line numbers and hunk separation
-    COMPACT = "compact"      # Token-efficient, new hunks only
+    COMPACT = "compact"  # Token-efficient, new hunks only
 ```
 
 `FormatMode` inherits from `str, Enum` so values compare directly with strings.

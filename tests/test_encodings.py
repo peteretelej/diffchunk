@@ -1,7 +1,8 @@
 """Test encoding support for diff files."""
 
-import pytest
 from pathlib import Path
+
+import pytest
 
 from src.tools import DiffChunkTools
 

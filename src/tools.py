@@ -7,17 +7,18 @@ import logging
 import os
 import shutil
 import time
-from typing import Dict, Any, List, Optional
-from .models import DiffSession, FormatMode, byte_size
+from typing import Any
+
 from .chunker import DEFAULT_MAX_CHUNK_BYTES, DiffChunker, EmptyDiffError
 from .formatter import format_chunk
+from .models import DiffSession, FormatMode, byte_size
 
 logger = logging.getLogger("diffchunk")
 
 DEFAULT_MAX_OUTPUT_BYTES = 19_000
 
 
-def _resolve_max_chunk_bytes(explicit: Optional[int]) -> int:
+def _resolve_max_chunk_bytes(explicit: int | None) -> int:
     """Resolve the per-chunk byte budget: param > env var > default."""
     if explicit is not None:
         if not isinstance(explicit, int) or explicit <= 0:
@@ -85,7 +86,7 @@ def _is_windows_tmp_request(absolute_file_path: str) -> bool:
     return _on_windows() and absolute_file_path.replace("\\", "/").startswith("/tmp/")
 
 
-def _map_windows_tmp_path(absolute_file_path: str) -> Optional[str]:
+def _map_windows_tmp_path(absolute_file_path: str) -> str | None:
     """Resolve a Git Bash /tmp request onto an existing Windows temp location.
 
     Git Bash agents pass POSIX-absolute /tmp paths whose files actually live
@@ -98,7 +99,7 @@ def _map_windows_tmp_path(absolute_file_path: str) -> Optional[str]:
     if not _is_windows_tmp_request(absolute_file_path):
         return None
     remainder = absolute_file_path[len("/tmp/") :]
-    roots: List[str] = []
+    roots: list[str] = []
     for env_name in ("TEMP", "TMP"):
         value = os.environ.get(env_name)
         if value and value not in roots:
@@ -132,7 +133,7 @@ class DiffChunkTools:
     """MCP tools for diff chunk navigation."""
 
     def __init__(self):
-        self.sessions: Dict[str, DiffSession] = {}  # file_key -> session
+        self.sessions: dict[str, DiffSession] = {}  # file_key -> session
         self.chunker = DiffChunker()
 
     def _get_file_key(self, absolute_file_path: str) -> str:
@@ -149,7 +150,7 @@ class DiffChunkTools:
         try:
             with open(canonical_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()[:16]  # Short hash
-        except (OSError, IOError) as e:
+        except OSError as e:
             if not os.path.exists(canonical_path) and _is_windows_tmp_request(
                 absolute_file_path
             ):
@@ -182,10 +183,10 @@ class DiffChunkTools:
         max_chunk_lines: int = 1000,
         skip_trivial: bool = True,
         skip_generated: bool = True,
-        include_patterns: Optional[str] = None,
-        exclude_patterns: Optional[str] = None,
-        context_lines: Optional[int] = None,
-        max_chunk_bytes: Optional[int] = None,
+        include_patterns: str | None = None,
+        exclude_patterns: str | None = None,
+        context_lines: int | None = None,
+        max_chunk_bytes: int | None = None,
     ) -> DiffSession:
         """Internal method to load and parse a diff file."""
         # Validate inputs
@@ -201,9 +202,10 @@ class DiffChunkTools:
 
         resolved_max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
 
-        if context_lines is not None:
-            if not isinstance(context_lines, int) or context_lines < 0:
-                raise ValueError("context_lines must be a non-negative integer or None")
+        if context_lines is not None and (
+            not isinstance(context_lines, int) or context_lines < 0
+        ):
+            raise ValueError("context_lines must be a non-negative integer or None")
 
         # Canonicalize path
         resolved_file_path = os.path.realpath(os.path.expanduser(absolute_file_path))
@@ -294,11 +296,11 @@ class DiffChunkTools:
         max_chunk_lines: int = 1000,
         skip_trivial: bool = True,
         skip_generated: bool = True,
-        include_patterns: Optional[str] = None,
-        exclude_patterns: Optional[str] = None,
-        context_lines: Optional[int] = None,
-        max_chunk_bytes: Optional[int] = None,
-    ) -> Dict[str, Any]:
+        include_patterns: str | None = None,
+        exclude_patterns: str | None = None,
+        context_lines: int | None = None,
+        max_chunk_bytes: int | None = None,
+    ) -> dict[str, Any]:
         """Load and parse a diff file into chunks."""
         session = self._load_diff_internal(
             absolute_file_path=absolute_file_path,
@@ -324,7 +326,7 @@ class DiffChunkTools:
             result["reason"] = session.empty_reason
         return result
 
-    def list_chunks(self, absolute_file_path: str) -> Dict[str, Any]:
+    def list_chunks(self, absolute_file_path: str) -> dict[str, Any]:
         """List all chunks with their metadata."""
         session = self._get_session(absolute_file_path)
 
@@ -405,7 +407,7 @@ class DiffChunkTools:
 
         return _apply_output_guard(output)
 
-    def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> List[int]:
+    def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> list[int]:
         """Find chunks containing files matching the given pattern."""
         session = self._get_session(absolute_file_path)
 
@@ -473,9 +475,9 @@ class DiffChunkTools:
     def get_file_diffs(
         self,
         absolute_file_path: str,
-        file_paths: List[str],
+        file_paths: list[str],
         max_bytes: int = 20_000,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Extract the diffs for multiple files in one parse pass."""
         if not isinstance(file_paths, list) or not file_paths:
             raise ValueError("file_paths must be a non-empty list of non-empty strings")
@@ -502,13 +504,13 @@ class DiffChunkTools:
             }
 
         # One parse pass over the diff file serves every requested path
-        sections: Dict[str, List[str]] = {}
+        sections: dict[str, list[str]] = {}
         for files, content in self.chunker.parser.parse_diff_file(session.file_path):
             sections.setdefault(files[-1], []).append(content)
 
         all_files = list(sections.keys())
-        resolved: List[str] = []
-        not_found: List[str] = []
+        resolved: list[str] = []
+        not_found: list[str] = []
         seen: set[str] = set()
         for request in file_paths:
             request = request.strip()
@@ -528,8 +530,8 @@ class DiffChunkTools:
                     resolved.append(match)
 
         # Add whole files in resolution order until the byte cap stops addition
-        files_result: List[Dict[str, Any]] = []
-        omitted: List[str] = []
+        files_result: list[dict[str, Any]] = []
+        omitted: list[str] = []
         truncated = False
         for target in resolved:
             diff = "\n\n".join(sections[target])
@@ -554,7 +556,7 @@ class DiffChunkTools:
             "bytes": byte_size(json.dumps(files_result)),
         }
 
-    def unload_diff(self, absolute_file_path: str) -> Dict[str, Any]:
+    def unload_diff(self, absolute_file_path: str) -> dict[str, Any]:
         """Remove a loaded session; a never-loaded path is a no-op success."""
         key = self._get_file_key(absolute_file_path)
         removed = self.sessions.pop(key, None) is not None
@@ -564,13 +566,13 @@ class DiffChunkTools:
             "remaining_sessions": len(self.sessions),
         }
 
-    def get_current_overview(self) -> Dict[str, Any]:
+    def get_current_overview(self) -> dict[str, Any]:
         """Get overview of all loaded diffs."""
         if not self.sessions:
             return {"loaded": False, "message": "No diffs currently loaded"}
 
         overviews = []
-        for file_key, session in self.sessions.items():
+        for session in self.sessions.values():
             overviews.append(
                 {
                     "file_path": session.file_path,

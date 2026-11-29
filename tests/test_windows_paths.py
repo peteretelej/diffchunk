@@ -103,9 +103,11 @@ class TestWindowsTmpResolution:
         monkeypatch.setattr(
             shutil,
             "which",
-            lambda name: str(tmp_path / "git-install" / "bin" / "bash.exe")
-            if name == "bash"
-            else None,
+            lambda name: (
+                str(tmp_path / "git-install" / "bin" / "bash.exe")
+                if name == "bash"
+                else None
+            ),
         )
 
         chunks = tools.list_chunks("/tmp/gitbash.diff")["chunks"]

@@ -190,7 +190,7 @@ load_diff(
     max_chunk_lines=2000,
     include_patterns="*.py,*.js",
     exclude_patterns="*test*",
-    context_lines=2
+    context_lines=2,
 )
 ```
 

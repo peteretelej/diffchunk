@@ -15,6 +15,7 @@ class TestCLIIntegration:
         """Test CLI displays help correctly."""
         result = subprocess.run(
             [sys.executable, "-m", "src.main", "--help"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=30,
@@ -29,6 +30,7 @@ class TestCLIIntegration:
         """Test CLI displays version correctly."""
         result = subprocess.run(
             [sys.executable, "-m", "src.main", "--version"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,
@@ -41,6 +43,7 @@ class TestCLIIntegration:
         """Test CLI handles invalid arguments gracefully."""
         result = subprocess.run(
             [sys.executable, "-m", "src.main", "--invalid-arg"],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,
@@ -109,7 +112,7 @@ class TestCLIIntegration:
             process.send_signal(subprocess.signal.SIGINT)
 
             # Wait for graceful shutdown
-            stdout, stderr = process.communicate(timeout=3)
+            _stdout, stderr = process.communicate(timeout=3)
 
             # Should exit cleanly with code 0 (KeyboardInterrupt exits with 0)
             assert process.returncode == 0
@@ -137,7 +140,7 @@ class TestCLIIntegration:
 
             # Terminate and get output
             process.terminate()
-            stdout, stderr = process.communicate(timeout=5)
+            _stdout, stderr = process.communicate(timeout=5)
 
             # Check startup messages
             assert "Starting diffchunk MCP server" in stderr
@@ -155,6 +158,7 @@ class TestCLIIntegration:
                 "-c",
                 "from src.main import main; print('Import successful')",
             ],
+            check=False,
             capture_output=True,
             text=True,
             timeout=10,

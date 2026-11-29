@@ -1,7 +1,7 @@
 """Diff chunking functionality."""
 
 import re
-from typing import Dict, List, Optional, Tuple
+
 from .models import DiffChunk, DiffSession, byte_size
 from .parser import DiffParser
 
@@ -37,10 +37,10 @@ class DiffChunker:
         session: DiffSession,
         skip_trivial: bool = True,
         skip_generated: bool = True,
-        include_patterns: List[str] | None = None,
-        exclude_patterns: List[str] | None = None,
+        include_patterns: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
         max_chunk_lines: int | None = None,
-        context_lines: Optional[int] = None,
+        context_lines: int | None = None,
         max_chunk_bytes: int | None = None,
     ) -> None:
         """Chunk a diff file into the session."""
@@ -54,11 +54,11 @@ class DiffChunker:
             raise ValueError("max_chunk_bytes must be a positive integer")
         chunk_number = 1
         current_chunk_lines = 0
-        current_chunk_content: List[str] = []
+        current_chunk_content: list[str] = []
         current_chunk_bytes = 0
-        current_chunk_files: List[str] = []
-        current_chunk_file_line_counts: Dict[str, int] = {}
-        current_chunk_file_changes: Dict[str, tuple[int, int]] = {}
+        current_chunk_files: list[str] = []
+        current_chunk_file_line_counts: dict[str, int] = {}
+        current_chunk_file_changes: dict[str, tuple[int, int]] = {}
 
         try:
             file_changes = list(self.parser.parse_diff_file(session.file_path))
@@ -215,13 +215,13 @@ class DiffChunker:
         self,
         session: DiffSession,
         chunk_number: int,
-        content_list: List[str],
-        files: List[str],
+        content_list: list[str],
+        files: list[str],
         line_count: int,
         parent_file: str | None = None,
         sub_chunk_index: int | None = None,
-        file_line_counts: Dict[str, int] | None = None,
-        file_changes: Dict[str, tuple[int, int]] | None = None,
+        file_line_counts: dict[str, int] | None = None,
+        file_changes: dict[str, tuple[int, int]] | None = None,
     ) -> None:
         """Save a chunk to the session."""
         # Remove duplicates from files while preserving order
@@ -247,12 +247,12 @@ class DiffChunker:
 
     def _split_large_file(
         self,
-        files: List[str],
+        files: list[str],
         content: str,
         file_line_count: int,
         max_chunk_lines: int,
         max_chunk_bytes: int,
-    ) -> List[Tuple[List[str], str, int]]:
+    ) -> list[tuple[list[str], str, int]]:
         """Split a large file's diff content at hunk boundaries."""
         if file_line_count <= max_chunk_lines and byte_size(content) <= max_chunk_bytes:
             return [(files, content, file_line_count)]
@@ -262,15 +262,15 @@ class DiffChunker:
 
         lines = content.split("\n")
         chunks = []
-        current_chunk_lines: List[str] = []
+        current_chunk_lines: list[str] = []
         current_chunk_line_count = 0
         # Running UTF-8 byte estimate: one byte per "\n" join separator per line
         current_chunk_bytes = 0
 
         # Keep track of file header (diff --git, index, +++, ---)
-        file_header_lines: List[str] = []
+        file_header_lines: list[str] = []
         in_header = True
-        header_bytes: Optional[int] = None
+        header_bytes: int | None = None
         # Set once a single hunk overflows the byte budget with no internal
         # boundary: that hunk stays whole, so skip further byte re-scan until
         # the next split.
