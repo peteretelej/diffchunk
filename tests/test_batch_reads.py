@@ -1,6 +1,7 @@
 """Tests for get_file_diffs, unload_diff, the shared session accessor, and per-file added/removed counts."""
 
 import json
+import re
 
 import pytest
 
@@ -248,7 +249,7 @@ class TestAccessorReloadOnMiss:
 
         monkeypatch.setattr(tools, "_get_file_key", alternating)
 
-        with pytest.raises(ValueError, match=batch_diff_path):
+        with pytest.raises(ValueError, match=re.escape(batch_diff_path)):
             tools._get_session(batch_diff_path)
 
 
