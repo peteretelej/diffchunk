@@ -168,6 +168,22 @@ load_diff(
 )
 ```
 
+### Empty Diffs
+
+Loading an empty diff, or one whose changes are all filtered out, succeeds and reports emptiness instead of raising an error:
+
+```python
+load_diff("/tmp/empty.diff")
+# → {"chunks": 0, "files": 0, "total_lines": 0, "file_path": "...",
+#    "files_excluded": 0, "empty": true,
+#    "reason": "Diff file parsed successfully but contains no changes"}
+
+list_chunks("/tmp/empty.diff")
+# → {"chunks": [], "total_token_count": 0, "empty": true, "reason": "..."}
+```
+
+`get_chunk` and `get_file_diff` on an empty session raise a clear error naming the situation ("the diff is empty or all changes were filtered out") instead of the generic not-found message. Non-empty diffs behave exactly as before and never carry the `empty` or `reason` fields.
+
 ### Format Options
 
 Use the `format` parameter on `get_chunk` to transform output for LLM consumption:

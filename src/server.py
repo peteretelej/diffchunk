@@ -37,6 +37,12 @@ def load_diff(
     max_chunk_lines: Annotated[
         int, Field(description="Maximum lines per chunk")
     ] = 1000,
+    max_chunk_bytes: Annotated[
+        Optional[int],
+        Field(
+            description="Maximum UTF-8 bytes per chunk (default: 12000, env DIFFCHUNK_MAX_CHUNK_BYTES)"
+        ),
+    ] = None,
     skip_trivial: Annotated[
         bool, Field(description="Skip whitespace-only changes")
     ] = True,
@@ -58,12 +64,13 @@ def load_diff(
         ),
     ] = None,
 ) -> str:
-    """Parse and load a diff file with custom chunking settings. Use this tool ONLY when you need non-default settings (custom chunk sizes, filtering patterns). Otherwise, use list_chunks, get_chunk, or find_chunks_for_files which auto-load with optimal defaults. CRITICAL: You must use an absolute directory path - relative paths will fail. The diff file will be too large for direct reading, so you MUST use diffchunk tools for navigation. When using tracking documents for analysis, remember to clean up tracking state before presenting final results. The response includes a `files_excluded` count showing how many files were removed by exclude_patterns."""
+    """Parse and load a diff file with custom chunking settings. Use this tool ONLY when you need non-default settings (custom chunk sizes, filtering patterns). Otherwise, use list_chunks, get_chunk, or find_chunks_for_files which auto-load with optimal defaults. CRITICAL: You must use an absolute directory path - relative paths will fail. The diff file will be too large for direct reading, so you MUST use diffchunk tools for navigation. When using tracking documents for analysis, remember to clean up tracking state before presenting final results. The response includes a `files_excluded` count showing how many files were removed by exclude_patterns. Chunk byte size can be tuned with `max_chunk_bytes` (default 12000 bytes per chunk, or the `DIFFCHUNK_MAX_CHUNK_BYTES` environment variable)."""
     logger.info("load_diff: %s", os.path.basename(absolute_file_path))
     logger.debug("load_diff full path: %s", absolute_file_path)
     result = tools.load_diff(
         absolute_file_path=absolute_file_path,
         max_chunk_lines=max_chunk_lines,
+        max_chunk_bytes=max_chunk_bytes,
         skip_trivial=skip_trivial,
         skip_generated=skip_generated,
         include_patterns=include_patterns,
@@ -104,7 +111,7 @@ def get_chunk(
         ),
     ] = "raw",
 ) -> str:
-    """Retrieve the actual content of a specific numbered chunk from a diff file. Auto-loads the diff file if not already loaded. Use this for systematic analysis of changes chunk-by-chunk, or to examine specific chunks identified via list_chunks or find_chunks_for_files. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT read diff files directly - they exceed LLM context windows. This tool provides manageable portions of large diffs. Track your progress through chunks when doing comprehensive analysis and clean up tracking documents before final results."""
+    """Retrieve the actual content of a specific numbered chunk from a diff file. Auto-loads the diff file if not already loaded. Use this for systematic analysis of changes chunk-by-chunk, or to examine specific chunks identified via list_chunks or find_chunks_for_files. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT read diff files directly - they exceed LLM context windows. This tool provides manageable portions of large diffs. Track your progress through chunks when doing comprehensive analysis and clean up tracking documents before final results. Output larger than a safe byte limit (default 19000 bytes, env DIFFCHUNK_MAX_OUTPUT_BYTES) is truncated at a character boundary with an inline [TRUNCATED] marker naming retry options."""
     logger.info(
         "get_chunk: %s chunk=%d", os.path.basename(absolute_file_path), chunk_number
     )

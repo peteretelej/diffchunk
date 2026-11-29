@@ -16,6 +16,11 @@ def estimate_tokens(content: str) -> int:
     return len(content) // 4
 
 
+def byte_size(content: str) -> int:
+    """Size of content in bytes (UTF-8 encoded length)."""
+    return len(content.encode("utf-8"))
+
+
 class FormatMode(str, Enum):
     """Output format modes for chunk content."""
 
@@ -69,6 +74,8 @@ class DiffSession:
         self.chunks: List[DiffChunk] = []
         self.file_to_chunks: Dict[str, List[int]] = {}
         self.stats: DiffStats = DiffStats(0, 0, 0)
+        # Set when the diff is empty or fully filtered; None means non-empty
+        self.empty_reason: str | None = None
 
     def add_chunk(self, chunk: DiffChunk) -> None:
         """Add a chunk to the session."""

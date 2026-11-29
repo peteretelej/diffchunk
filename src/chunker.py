@@ -2,15 +2,34 @@
 
 import re
 from typing import Dict, List, Optional, Tuple
-from .models import DiffChunk, DiffSession
+from .models import DiffChunk, DiffSession, byte_size
 from .parser import DiffParser
+
+DEFAULT_MAX_CHUNK_BYTES = 12_000
+
+
+class EmptyDiffError(ValueError):
+    """A diff parsed successfully but contains no chunks.
+
+    Raised when the parser yields no changes, or when filters remove
+    every change. Carries a human-readable `reason`.
+    """
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class DiffChunker:
     """Chunks diff content into manageable pieces."""
 
-    def __init__(self, max_chunk_lines: int = 1000):
+    def __init__(
+        self,
+        max_chunk_lines: int = 1000,
+        max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
+    ):
         self.max_chunk_lines = max_chunk_lines
+        self.max_chunk_bytes = max_chunk_bytes
         self.parser = DiffParser()
 
     def chunk_diff(
@@ -22,15 +41,21 @@ class DiffChunker:
         exclude_patterns: List[str] | None = None,
         max_chunk_lines: int | None = None,
         context_lines: Optional[int] = None,
+        max_chunk_bytes: int | None = None,
     ) -> None:
         """Chunk a diff file into the session."""
         if max_chunk_lines is None:
             max_chunk_lines = self.max_chunk_lines
         elif not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
             raise ValueError("max_chunk_lines must be a positive integer")
+        if max_chunk_bytes is None:
+            max_chunk_bytes = self.max_chunk_bytes
+        elif not isinstance(max_chunk_bytes, int) or max_chunk_bytes <= 0:
+            raise ValueError("max_chunk_bytes must be a positive integer")
         chunk_number = 1
         current_chunk_lines = 0
         current_chunk_content: List[str] = []
+        current_chunk_bytes = 0
         current_chunk_files: List[str] = []
         current_chunk_file_line_counts: Dict[str, int] = {}
 
@@ -46,7 +71,9 @@ class DiffChunker:
             ]
 
         if not file_changes:
-            raise ValueError("Diff file parsed successfully but contains no changes")
+            raise EmptyDiffError(
+                "Diff file parsed successfully but contains no changes"
+            )
 
         files_excluded_count = 0
 
@@ -65,12 +92,13 @@ class DiffChunker:
                 continue
 
             content_lines = self.parser.count_lines(content)
+            content_bytes = byte_size(content)
 
             # Use the b/ path (last file) as the canonical name
             file_name = files[-1]
 
-            # Check if this file needs to be split
-            if content_lines > max_chunk_lines:
+            # Check if this file needs to be split (either budget exceeded)
+            if content_lines > max_chunk_lines or content_bytes > max_chunk_bytes:
                 # Save current chunk if it has content
                 if current_chunk_content:
                     self._save_chunk(
@@ -85,11 +113,12 @@ class DiffChunker:
                     current_chunk_content = []
                     current_chunk_files = []
                     current_chunk_lines = 0
+                    current_chunk_bytes = 0
                     current_chunk_file_line_counts = {}
 
                 # Split the large file
                 file_chunks = self._split_large_file(
-                    files, content, content_lines, max_chunk_lines
+                    files, content, content_lines, max_chunk_lines, max_chunk_bytes
                 )
                 parent_file = files[0] if len(files) == 1 else f"{len(files)} files"
 
@@ -109,10 +138,15 @@ class DiffChunker:
                     )
                     chunk_number += 1
             else:
-                # Check if we need to start a new chunk
-                if (
-                    current_chunk_content
-                    and current_chunk_lines + content_lines > max_chunk_lines
+                # Check if we need to start a new chunk. Joined content is
+                # "\n\n".join(parts), so adding one part adds 2 bytes per
+                # existing part for the separators.
+                candidate_bytes = (
+                    current_chunk_bytes + content_bytes + 2 * len(current_chunk_content)
+                )
+                if current_chunk_content and (
+                    current_chunk_lines + content_lines > max_chunk_lines
+                    or candidate_bytes > max_chunk_bytes
                 ):
                     # Save current chunk
                     self._save_chunk(
@@ -129,12 +163,14 @@ class DiffChunker:
                     current_chunk_content = []
                     current_chunk_files = []
                     current_chunk_lines = 0
+                    current_chunk_bytes = 0
                     current_chunk_file_line_counts = {}
 
                 # Add to current chunk
                 current_chunk_content.append(content)
                 current_chunk_files.extend(files)
                 current_chunk_lines += content_lines
+                current_chunk_bytes += content_bytes
                 current_chunk_file_line_counts[file_name] = content_lines
 
         # Save final chunk if it has content
@@ -153,9 +189,10 @@ class DiffChunker:
         session.stats.files_excluded = files_excluded_count
 
         if not session.chunks:
-            raise ValueError(
-                "No chunks created - all changes may have been filtered out"
-            )
+            reason = "No chunks created - all changes may have been filtered out"
+            if files_excluded_count > 0:
+                reason += f" ({files_excluded_count} files excluded by include/exclude patterns)"
+            raise EmptyDiffError(reason)
 
     def _save_chunk(
         self,
@@ -190,10 +227,15 @@ class DiffChunker:
         session.add_chunk(chunk)
 
     def _split_large_file(
-        self, files: List[str], content: str, file_line_count: int, max_chunk_lines: int
+        self,
+        files: List[str],
+        content: str,
+        file_line_count: int,
+        max_chunk_lines: int,
+        max_chunk_bytes: int,
     ) -> List[Tuple[List[str], str, int]]:
         """Split a large file's diff content at hunk boundaries."""
-        if file_line_count <= max_chunk_lines:
+        if file_line_count <= max_chunk_lines and byte_size(content) <= max_chunk_bytes:
             return [(files, content, file_line_count)]
 
         # Pattern to match hunk headers like @@ -1,4 +1,6 @@
@@ -203,12 +245,19 @@ class DiffChunker:
         chunks = []
         current_chunk_lines: List[str] = []
         current_chunk_line_count = 0
+        # Running UTF-8 byte estimate: one byte per "\n" join separator per line
+        current_chunk_bytes = 0
 
         # Keep track of file header (diff --git, index, +++, ---)
-        file_header_lines = []
+        file_header_lines: List[str] = []
         in_header = True
+        header_bytes: Optional[int] = None
+        # Set once a single hunk overflows the byte budget with no internal
+        # boundary: that hunk stays whole, so skip further byte re-scan until
+        # the next split.
+        byte_overflow_whole_hunk = False
 
-        # Be very aggressive about staying under the limit
+        # Be very aggressive about staying under the limits
         target_chunk_size = max(
             max_chunk_lines * 0.8, 200
         )  # 80% of limit or 200 lines minimum
@@ -218,6 +267,7 @@ class DiffChunker:
                 # Collect file header lines until we reach the first hunk
                 if hunk_pattern.match(line):
                     in_header = False
+                    header_bytes = byte_size("\n".join(file_header_lines)) + 1
                 else:
                     file_header_lines.append(line)
                     continue
@@ -226,11 +276,16 @@ class DiffChunker:
             is_hunk_header = hunk_pattern.match(line)
             total_size = current_chunk_line_count + len(file_header_lines)
 
-            # Much more aggressive splitting criteria
+            # Much more aggressive splitting criteria. The byte condition
+            # keeps an over-budget hunk (never split mid-hunk) as its own
+            # sub-chunk instead of gluing the next hunk onto it.
             should_split = (
                 is_hunk_header
                 and current_chunk_lines
-                and total_size >= target_chunk_size
+                and (
+                    total_size >= target_chunk_size
+                    or current_chunk_bytes + (header_bytes or 0) >= max_chunk_bytes
+                )
             )
 
             if should_split:
@@ -248,10 +303,13 @@ class DiffChunker:
                 # Start new chunk with file header
                 current_chunk_lines = []
                 current_chunk_line_count = 0
+                current_chunk_bytes = 0
+                byte_overflow_whole_hunk = False
 
             current_chunk_lines.append(line)
             if line.strip():  # Count non-empty lines
                 current_chunk_line_count += 1
+            current_chunk_bytes += byte_size(line) + 1
 
             # STRICT enforcement: split immediately if we exceed limit
             if current_chunk_line_count + len(file_header_lines) >= max_chunk_lines:
@@ -280,6 +338,10 @@ class DiffChunker:
                     current_chunk_line_count = len(
                         [line for line in current_chunk_lines if line.strip()]
                     )
+                    current_chunk_bytes = sum(
+                        byte_size(line) + 1 for line in current_chunk_lines
+                    )
+                    byte_overflow_whole_hunk = False
                 else:
                     # No hunk boundary found, force split anyway
                     chunk_content = "\n".join(file_header_lines + current_chunk_lines)
@@ -295,6 +357,44 @@ class DiffChunker:
                     # Start fresh
                     current_chunk_lines = []
                     current_chunk_line_count = 0
+                    current_chunk_bytes = 0
+                    byte_overflow_whole_hunk = False
+
+            # Byte budget enforcement: split at the last hunk boundary when
+            # over budget, never mid-hunk. A hunk with no internal boundary
+            # stays whole (the output guard owns its oversized output).
+            if (
+                not byte_overflow_whole_hunk
+                and current_chunk_bytes + (header_bytes or 0) >= max_chunk_bytes
+            ):
+                last_hunk_idx = None
+                for j in range(len(current_chunk_lines) - 1, -1, -1):
+                    if hunk_pattern.match(current_chunk_lines[j]):
+                        last_hunk_idx = j
+                        break
+
+                if last_hunk_idx is not None and last_hunk_idx > 0:
+                    split_content = current_chunk_lines[:last_hunk_idx]
+                    chunk_content = "\n".join(file_header_lines + split_content)
+                    actual_lines = len(
+                        [
+                            line
+                            for line in (file_header_lines + split_content)
+                            if line.strip()
+                        ]
+                    )
+                    chunks.append((files, chunk_content, actual_lines))
+
+                    current_chunk_lines = current_chunk_lines[last_hunk_idx:]
+                    current_chunk_line_count = len(
+                        [line for line in current_chunk_lines if line.strip()]
+                    )
+                    current_chunk_bytes = sum(
+                        byte_size(line) + 1 for line in current_chunk_lines
+                    )
+                else:
+                    # Single hunk over budget: stays whole
+                    byte_overflow_whole_hunk = True
 
         # Save final chunk
         if current_chunk_lines:

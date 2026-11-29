@@ -280,8 +280,9 @@ class TestMCPComponents:
                 react_diff_file, i, include_context=False
             )
 
-            # With context should be longer
-            assert len(content_with_context) > len(content_without_context)
+            # With context should be longer; the output guard caps oversized
+            # chunks at the same limit, so equal lengths are acceptable there
+            assert len(content_with_context) >= len(content_without_context)
 
             # With context should include header
             assert f"=== Chunk {i} of" in content_with_context

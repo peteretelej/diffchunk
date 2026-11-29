@@ -7,10 +7,66 @@ import os
 import time
 from typing import Dict, Any, List, Optional
 from .models import DiffSession, FormatMode
-from .chunker import DiffChunker
+from .chunker import DEFAULT_MAX_CHUNK_BYTES, DiffChunker, EmptyDiffError
 from .formatter import format_chunk
 
 logger = logging.getLogger("diffchunk")
+
+DEFAULT_MAX_OUTPUT_BYTES = 19_000
+
+
+def _resolve_max_chunk_bytes(explicit: Optional[int]) -> int:
+    """Resolve the per-chunk byte budget: param > env var > default."""
+    if explicit is not None:
+        if not isinstance(explicit, int) or explicit <= 0:
+            raise ValueError("max_chunk_bytes must be a positive integer")
+        return explicit
+    env_value = os.environ.get("DIFFCHUNK_MAX_CHUNK_BYTES")
+    if env_value:
+        try:
+            value = int(env_value)
+        except ValueError:
+            raise ValueError(
+                f"DIFFCHUNK_MAX_CHUNK_BYTES must be a positive integer, got: {env_value}"
+            )
+        if value <= 0:
+            raise ValueError("DIFFCHUNK_MAX_CHUNK_BYTES must be a positive integer")
+        return value
+    return DEFAULT_MAX_CHUNK_BYTES
+
+
+def _resolve_max_output_bytes() -> int:
+    """Resolve the get_chunk output guard limit: env var > default."""
+    env_value = os.environ.get("DIFFCHUNK_MAX_OUTPUT_BYTES")
+    if env_value:
+        try:
+            value = int(env_value)
+        except ValueError:
+            raise ValueError(
+                f"DIFFCHUNK_MAX_OUTPUT_BYTES must be a positive integer, got: {env_value}"
+            )
+        if value <= 0:
+            raise ValueError("DIFFCHUNK_MAX_OUTPUT_BYTES must be a positive integer")
+        return value
+    return DEFAULT_MAX_OUTPUT_BYTES
+
+
+def _apply_output_guard(output: str) -> str:
+    """Truncate oversized output at a whole-character boundary with a marker."""
+    limit = _resolve_max_output_bytes()
+    encoded = output.encode("utf-8")
+    if len(encoded) <= limit:
+        return output
+    # Hold back enough bytes for the truncation notice so the total stays <= limit
+    reserve = 256
+    shown = encoded[: max(limit - reserve, 0)].decode("utf-8", errors="ignore")
+    shown_bytes = len(shown.encode("utf-8"))
+    marker = (
+        f"\n\n[TRUNCATED] Output was {len(encoded)} bytes; showing first {shown_bytes} "
+        f'bytes (limit {limit}). Retry with format="compact", or re-load the diff '
+        f"with a smaller max_chunk_bytes.]"
+    )
+    return shown + marker
 
 
 class DiffChunkTools:
@@ -54,6 +110,7 @@ class DiffChunkTools:
         include_patterns: Optional[str] = None,
         exclude_patterns: Optional[str] = None,
         context_lines: Optional[int] = None,
+        max_chunk_bytes: Optional[int] = None,
     ) -> DiffSession:
         """Internal method to load and parse a diff file."""
         # Validate inputs
@@ -66,6 +123,8 @@ class DiffChunkTools:
 
         if not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
             raise ValueError("max_chunk_lines must be a positive integer")
+
+        resolved_max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
 
         if context_lines is not None:
             if not isinstance(context_lines, int) or context_lines < 0:
@@ -103,27 +162,45 @@ class DiffChunkTools:
 
         # Chunk the diff
         start = time.monotonic()
-        self.chunker.chunk_diff(
-            session,
-            max_chunk_lines=max_chunk_lines,
-            skip_trivial=skip_trivial,
-            skip_generated=skip_generated,
-            include_patterns=include_list,
-            exclude_patterns=exclude_list,
-            context_lines=context_lines,
-        )
+        empty_reason: str | None = None
+        try:
+            self.chunker.chunk_diff(
+                session,
+                max_chunk_lines=max_chunk_lines,
+                skip_trivial=skip_trivial,
+                skip_generated=skip_generated,
+                include_patterns=include_list,
+                exclude_patterns=exclude_list,
+                context_lines=context_lines,
+                max_chunk_bytes=resolved_max_chunk_bytes,
+            )
+        except EmptyDiffError as e:
+            empty_reason = e.reason
         elapsed = time.monotonic() - start
-        logger.info(
-            "Loading diff: %s (max_chunk_lines=%d) - %d chunks, %d files in %.2fs",
-            os.path.basename(resolved_file_path),
-            max_chunk_lines,
-            session.stats.chunks_count,
-            session.stats.total_files,
-            elapsed,
-        )
+
+        if empty_reason is not None:
+            logger.info(
+                "Loading diff: %s (max_chunk_lines=%d, max_chunk_bytes=%d) - empty (%s) in %.2fs",
+                os.path.basename(resolved_file_path),
+                max_chunk_lines,
+                resolved_max_chunk_bytes,
+                empty_reason,
+                elapsed,
+            )
+        else:
+            logger.info(
+                "Loading diff: %s (max_chunk_lines=%d, max_chunk_bytes=%d) - %d chunks, %d files in %.2fs",
+                os.path.basename(resolved_file_path),
+                max_chunk_lines,
+                resolved_max_chunk_bytes,
+                session.stats.chunks_count,
+                session.stats.total_files,
+                elapsed,
+            )
         logger.debug("Full diff path: %s", resolved_file_path)
 
-        # Store session
+        # Store session (empty diffs store an empty session successfully)
+        session.empty_reason = empty_reason
         file_key = self._get_file_key(absolute_file_path)
         self.sessions[file_key] = session
 
@@ -138,6 +215,7 @@ class DiffChunkTools:
         include_patterns: Optional[str] = None,
         exclude_patterns: Optional[str] = None,
         context_lines: Optional[int] = None,
+        max_chunk_bytes: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Load and parse a diff file into chunks."""
         session = self._load_diff_internal(
@@ -148,21 +226,34 @@ class DiffChunkTools:
             include_patterns=include_patterns,
             exclude_patterns=exclude_patterns,
             context_lines=context_lines,
+            max_chunk_bytes=max_chunk_bytes,
         )
 
         # Return overview
-        return {
+        result = {
             "chunks": session.stats.chunks_count,
             "files": session.stats.total_files,
             "total_lines": session.stats.total_lines,
             "file_path": absolute_file_path,
             "files_excluded": session.stats.files_excluded,
         }
+        if session.empty_reason is not None:
+            result["empty"] = True
+            result["reason"] = session.empty_reason
+        return result
 
     def list_chunks(self, absolute_file_path: str) -> Dict[str, Any]:
         """List all chunks with their metadata."""
         file_key = self._ensure_loaded(absolute_file_path)
         session = self.sessions[file_key]
+
+        if session.empty_reason is not None:
+            return {
+                "chunks": [],
+                "total_token_count": 0,
+                "empty": True,
+                "reason": session.empty_reason,
+            }
 
         chunk_infos = session.list_chunk_infos()
 
@@ -198,6 +289,11 @@ class DiffChunkTools:
         file_key = self._ensure_loaded(absolute_file_path)
         session = self.sessions[file_key]
 
+        if session.empty_reason is not None:
+            raise ValueError(
+                f"Chunk {chunk_number} not available - the diff is empty or all changes were filtered out ({session.empty_reason})."
+            )
+
         if not isinstance(chunk_number, int) or chunk_number <= 0:
             raise ValueError("chunk_number must be a positive integer")
 
@@ -223,9 +319,11 @@ class DiffChunkTools:
             header += f"Files: {', '.join(chunk.files)}\n"
             header += f"Lines: {chunk.line_count}\n"
             header += "=" * 50 + "\n"
-            return header + content
+            output = header + content
         else:
-            return content
+            output = content
+
+        return _apply_output_guard(output)
 
     def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> List[int]:
         """Find chunks containing files matching the given pattern."""
@@ -245,6 +343,11 @@ class DiffChunkTools:
         """Extract the diff for a single file from a loaded diff."""
         file_key = self._ensure_loaded(absolute_file_path)
         session = self.sessions[file_key]
+
+        if session.empty_reason is not None:
+            raise ValueError(
+                f"No files in the diff - it is empty or fully filtered ({session.empty_reason})."
+            )
 
         if not isinstance(file_path, str) or not file_path.strip():
             raise ValueError("file_path must be a non-empty string")

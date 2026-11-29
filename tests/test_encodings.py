@@ -50,11 +50,13 @@ index 1234567..abcdefg 100644
         assert result["files"] > 0
 
     def test_empty_diff_error(self, tools, tmp_path):
-        """Test error message for empty diff files."""
+        """Test structured empty result for empty diff files."""
         empty_file = tmp_path / "empty.diff"
         empty_file.write_text("")
 
-        with pytest.raises(
-            ValueError, match="Diff file parsed successfully but contains no changes"
-        ):
-            tools.load_diff(str(empty_file))
+        result = tools.load_diff(str(empty_file))
+        assert result["chunks"] == 0
+        assert result["files"] == 0
+        assert result["total_lines"] == 0
+        assert result["empty"] is True
+        assert "no changes" in result["reason"]

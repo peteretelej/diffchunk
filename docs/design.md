@@ -30,6 +30,17 @@ def load_diff(
 
 **Returns:** `{"chunks": int, "files": int, "total_lines": int, "file_path": str, "files_excluded": int}`
 
+### Empty results
+
+An empty diff (or one whose changes are all filtered out) loads as a success with zero chunks; it is not an error. `DiffSession.empty_reason` holds the reason string when the session is empty.
+
+- `load_diff` adds `"empty": true` and `"reason": str` to its result: `{"chunks": 0, "files": 0, "total_lines": 0, "file_path": str, "files_excluded": int, "empty": true, "reason": str}`
+- `list_chunks` returns `{"chunks": [], "total_token_count": 0, "empty": true, "reason": str}`
+- `get_chunk` raises `ValueError` naming the empty situation ("the diff is empty or all changes were filtered out") instead of the chunk-not-found message
+- `get_file_diff` raises `ValueError` ("no files in the diff - it is empty or fully filtered") instead of the no-match message
+
+Non-empty diffs are unchanged and never carry `empty`/`reason` fields.
+
 ### list_chunks (Auto-loading)
 
 ```python
