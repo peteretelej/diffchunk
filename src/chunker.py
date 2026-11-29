@@ -180,7 +180,8 @@ class DiffChunker:
                 current_chunk_files.extend(files)
                 current_chunk_lines += content_lines
                 current_chunk_bytes += content_bytes
-                current_chunk_file_line_counts[file_name] = content_lines
+                prev_lines = current_chunk_file_line_counts.get(file_name, 0)
+                current_chunk_file_line_counts[file_name] = prev_lines + content_lines
                 prev_added, prev_removed = current_chunk_file_changes.get(
                     file_name, (0, 0)
                 )

@@ -1,0 +1,8 @@
+diff --git a/counters.py b/counters.py
+index a1b2c3d..d4c3b2a 100644
+--- a/counters.py
++++ b/counters.py
+@@ -1,2 +1,4 @@
+ existing counter
++100 default increment
++200 upper bound added in this change

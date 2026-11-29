@@ -1,11 +1,65 @@
 """CLI integration tests for main.py entry point."""
 
 import platform
+import queue
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
+
+READY_BANNER = "Server ready - waiting for MCP client connection"
+
+
+def _start_stderr_collector(process: subprocess.Popen) -> queue.Queue:
+    """Collect server stderr lines on a daemon thread until EOF."""
+    line_queue: queue.Queue = queue.Queue()
+
+    def _reader() -> None:
+        assert process.stderr is not None
+        for line in process.stderr:
+            line_queue.put(line)
+        line_queue.put(None)  # EOF sentinel
+
+    threading.Thread(target=_reader, daemon=True).start()
+    return line_queue
+
+
+def _wait_for_ready(line_queue: queue.Queue, timeout: float = 15.0) -> str:
+    """Collect stderr until the readiness banner arrives; fail on timeout."""
+    collected: list[str] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        try:
+            item = line_queue.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if item is None:
+            break
+        collected.append(item)
+        if READY_BANNER in item:
+            return "".join(collected)
+    pytest.fail(
+        f"Server did not report ready within {timeout}s. stderr: {''.join(collected)!r}"
+    )
+
+
+def _drain_stderr(line_queue: queue.Queue, timeout: float = 3.0) -> str:
+    """Collect remaining stderr lines until EOF or the deadline passes."""
+    collected: list[str] = []
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        try:
+            item = line_queue.get(timeout=remaining)
+        except queue.Empty:
+            break
+        if item is None:
+            break
+        collected.append(item)
+    return "".join(collected)
 
 
 class TestCLIIntegration:
@@ -64,16 +118,15 @@ class TestCLIIntegration:
         )
 
         try:
-            # Give it a moment to start and check stderr for startup messages
-            time.sleep(1)
+            # Wait until the server signals readiness on stderr
+            stderr_text = _wait_for_ready(_start_stderr_collector(process))
 
             # The process should still be running (waiting for MCP input)
             return_code = process.poll()
             if return_code is not None:
-                # Process exited, get output to understand why
-                stdout, stderr = process.communicate(timeout=1)
+                stdout = process.stdout.read() if process.stdout else ""
                 pytest.fail(
-                    f"Server exited with code {return_code}. stderr: {stderr}, stdout: {stdout}"
+                    f"Server exited with code {return_code}. stderr: {stderr_text}, stdout: {stdout}"
                 )
 
             # Server should be running and waiting for input
@@ -103,16 +156,18 @@ class TestCLIIntegration:
             stdin=subprocess.PIPE,
             text=True,
         )
+        collector = _start_stderr_collector(process)
 
         try:
-            # Give it a moment to start
-            time.sleep(1)
+            # Wait until the server signals readiness, then interrupt
+            _wait_for_ready(collector)
 
             # Send interrupt signal
             process.send_signal(subprocess.signal.SIGINT)
 
             # Wait for graceful shutdown
-            _stdout, stderr = process.communicate(timeout=3)
+            process.wait(timeout=3)
+            stderr = _drain_stderr(collector)
 
             # Should exit cleanly with code 0 (KeyboardInterrupt exits with 0)
             assert process.returncode == 0
@@ -133,18 +188,20 @@ class TestCLIIntegration:
             text=True,
         )
 
-        try:
-            # Give extra time on Windows where startup is slower
-            startup_wait = 3 if platform.system() == "Windows" else 1
-            time.sleep(startup_wait)
+        collector = _start_stderr_collector(process)
 
-            # Terminate and get output
+        try:
+            # Wait until the server signals readiness on stderr
+            stderr = _wait_for_ready(collector)
+
+            # Terminate and collect any remaining output
             process.terminate()
-            _stdout, stderr = process.communicate(timeout=5)
+            process.wait(timeout=5)
+            stderr += _drain_stderr(collector)
 
             # Check startup messages
             assert "Starting diffchunk MCP server" in stderr
-            assert "Server ready - waiting for MCP client connection" in stderr
+            assert READY_BANNER in stderr
 
         except subprocess.TimeoutExpired:
             process.kill()

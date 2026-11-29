@@ -136,15 +136,22 @@ class DiffChunkTools:
         self.sessions: dict[str, DiffSession] = {}  # file_key -> session
         self.chunker = DiffChunker()
 
-    def _get_file_key(self, absolute_file_path: str) -> str:
-        """Generate unique key from canonical path + content hash."""
-        # Canonicalize the path; Git Bash /tmp requests map to their Windows
-        # location so the key stays stable across resolution changes
+    def _canonical_path(self, absolute_file_path: str) -> str:
+        """Canonicalize a path without requiring the file to exist.
+
+        Git Bash /tmp requests map to their Windows location so the key
+        stays stable across resolution changes.
+        """
         canonical_path = os.path.realpath(os.path.expanduser(absolute_file_path))
         if not os.path.exists(canonical_path):
             mapped = _map_windows_tmp_path(absolute_file_path)
             if mapped is not None:
                 canonical_path = os.path.realpath(mapped)
+        return canonical_path
+
+    def _get_file_key(self, absolute_file_path: str) -> str:
+        """Generate unique key from canonical path + content hash."""
+        canonical_path = self._canonical_path(absolute_file_path)
 
         # Read file content and compute hash
         try:
@@ -503,10 +510,13 @@ class DiffChunkTools:
                 "reason": session.empty_reason,
             }
 
-        # One parse pass over the diff file serves every requested path
+        # One parse pass over the diff file serves every requested path;
+        # sections are indexed under every name they carry so a rename's
+        # a-side path resolves to the same content get_file_diff returns
         sections: dict[str, list[str]] = {}
         for files, content in self.chunker.parser.parse_diff_file(session.file_path):
-            sections.setdefault(files[-1], []).append(content)
+            for name in files:
+                sections.setdefault(name, []).append(content)
 
         all_files = list(sections.keys())
         resolved: list[str] = []
@@ -557,11 +567,18 @@ class DiffChunkTools:
         }
 
     def unload_diff(self, absolute_file_path: str) -> dict[str, Any]:
-        """Remove a loaded session; a never-loaded path is a no-op success."""
-        key = self._get_file_key(absolute_file_path)
-        removed = self.sessions.pop(key, None) is not None
+        """Remove a loaded session; a never-loaded path is a no-op success.
+
+        Evicts every session under the path's canonical prefix, so a diff
+        file that changed since load (stale content-hash key) is unloaded,
+        and a deleted file is evicted honestly instead of missed.
+        """
+        prefix = f"{self._canonical_path(absolute_file_path)}#"
+        stale_keys = [key for key in self.sessions if key.startswith(prefix)]
+        for key in stale_keys:
+            del self.sessions[key]
         return {
-            "unloaded": removed,
+            "unloaded": bool(stale_keys),
             "file_path": absolute_file_path,
             "remaining_sessions": len(self.sessions),
         }

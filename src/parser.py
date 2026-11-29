@@ -143,7 +143,7 @@ class DiffParser:
         # Detect encoding from sample
         with open(file_path, "rb") as f:
             sample = f.read(8192)
-        result = chardet.detect(sample)
+        result = chardet.detect(sample, exclude_encodings=["utf-7"])
 
         # Use detected encoding if confident, otherwise UTF-8
         encoding = (
