@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import time
 from typing import Dict, Any, List, Optional
 from .models import DiffSession, FormatMode, byte_size
@@ -70,6 +71,63 @@ def _apply_output_guard(output: str) -> str:
     return shown + marker
 
 
+def _on_windows() -> bool:
+    """Platform predicate for the Windows-only /tmp branch.
+
+    A module function so tests can inject it; patching os.name globally
+    would flip pathlib internals inside the test runner itself.
+    """
+    return os.name == "nt"
+
+
+def _is_windows_tmp_request(absolute_file_path: str) -> bool:
+    """True for POSIX-absolute /tmp requests on Windows (the Git Bash pattern)."""
+    return _on_windows() and absolute_file_path.replace("\\", "/").startswith("/tmp/")
+
+
+def _map_windows_tmp_path(absolute_file_path: str) -> Optional[str]:
+    """Resolve a Git Bash /tmp request onto an existing Windows temp location.
+
+    Git Bash agents pass POSIX-absolute /tmp paths whose files actually live
+    under %TEMP%, %TMP%, or the Git-for-Windows/MSYS2 root's tmp directory.
+    The remainder after /tmp/ is mapped in full, so /tmp/a/b/foo.diff only
+    ever resolves to <root>/a/b/foo.diff, never a same-named file elsewhere.
+    Returns None when the request is not a Windows /tmp path or no candidate
+    exists (POSIX never enters this probe).
+    """
+    if not _is_windows_tmp_request(absolute_file_path):
+        return None
+    remainder = absolute_file_path[len("/tmp/") :]
+    roots: List[str] = []
+    for env_name in ("TEMP", "TMP"):
+        value = os.environ.get(env_name)
+        if value and value not in roots:
+            roots.append(value)
+    bash = shutil.which("bash")
+    if bash:
+        # <root>\bin\bash.exe -> <root>\tmp (Git for Windows / MSYS2 layout)
+        roots.append(os.path.join(os.path.dirname(os.path.dirname(bash)), "tmp"))
+    for root in roots:
+        candidate = os.path.join(root, *[p for p in remainder.split("/") if p])
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _diff_not_found_message(absolute_file_path: str) -> str:
+    """Not-found error text, with a cygpath hint for Windows /tmp requests."""
+    message = (
+        f"Diff file not found: {absolute_file_path}. "
+        "Verify the file exists and the path is absolute."
+    )
+    if _is_windows_tmp_request(absolute_file_path):
+        message += (
+            f" On Git Bash for Windows, run `cygpath -w {absolute_file_path}` "
+            "to get the real Windows path, or copy the file using a Windows path."
+        )
+    return message
+
+
 class DiffChunkTools:
     """MCP tools for diff chunk navigation."""
 
@@ -79,28 +137,26 @@ class DiffChunkTools:
 
     def _get_file_key(self, absolute_file_path: str) -> str:
         """Generate unique key from canonical path + content hash."""
-        # Canonicalize the path
+        # Canonicalize the path; Git Bash /tmp requests map to their Windows
+        # location so the key stays stable across resolution changes
         canonical_path = os.path.realpath(os.path.expanduser(absolute_file_path))
+        if not os.path.exists(canonical_path):
+            mapped = _map_windows_tmp_path(absolute_file_path)
+            if mapped is not None:
+                canonical_path = os.path.realpath(mapped)
 
         # Read file content and compute hash
         try:
             with open(canonical_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()[:16]  # Short hash
         except (OSError, IOError) as e:
+            if not os.path.exists(canonical_path) and _is_windows_tmp_request(
+                absolute_file_path
+            ):
+                raise ValueError(_diff_not_found_message(absolute_file_path))
             raise ValueError(f"Cannot access file {absolute_file_path}: {e}")
 
         return f"{canonical_path}#{content_hash}"
-
-    def _ensure_loaded(self, absolute_file_path: str, **load_kwargs) -> str:
-        """Ensure diff is loaded, return file key."""
-        file_key = self._get_file_key(absolute_file_path)
-
-        if file_key not in self.sessions:
-            # Auto-load with provided or default settings
-            self._load_diff_internal(absolute_file_path, **load_kwargs)
-            file_key = self._get_file_key(absolute_file_path)  # Refresh after load
-
-        return file_key
 
     def _get_session(self, absolute_file_path: str) -> DiffSession:
         """Resolve a loaded session, reloading once on a cache miss.
@@ -159,9 +215,16 @@ class DiffChunkTools:
             raise ValueError(f"Path is not a file: {resolved_file_path}")
 
         if not os.path.exists(resolved_file_path):
-            raise ValueError(
-                f"Diff file not found: {absolute_file_path}. Verify the file exists and the path is absolute."
-            )
+            mapped = _map_windows_tmp_path(absolute_file_path)
+            if mapped is not None:
+                resolved_file_path = os.path.realpath(mapped)
+                logger.info(
+                    "Mapped Git Bash /tmp path %s to Windows path %s",
+                    absolute_file_path,
+                    resolved_file_path,
+                )
+            else:
+                raise ValueError(_diff_not_found_message(absolute_file_path))
 
         if not os.access(resolved_file_path, os.R_OK):
             raise ValueError(f"Cannot read file: {resolved_file_path}")
@@ -263,8 +326,7 @@ class DiffChunkTools:
 
     def list_chunks(self, absolute_file_path: str) -> Dict[str, Any]:
         """List all chunks with their metadata."""
-        file_key = self._ensure_loaded(absolute_file_path)
-        session = self.sessions[file_key]
+        session = self._get_session(absolute_file_path)
 
         if session.empty_reason is not None:
             return {
@@ -305,8 +367,7 @@ class DiffChunkTools:
         format: str = "raw",
     ) -> str:
         """Get the content of a specific chunk."""
-        file_key = self._ensure_loaded(absolute_file_path)
-        session = self.sessions[file_key]
+        session = self._get_session(absolute_file_path)
 
         if session.empty_reason is not None:
             raise ValueError(
@@ -346,8 +407,7 @@ class DiffChunkTools:
 
     def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> List[int]:
         """Find chunks containing files matching the given pattern."""
-        file_key = self._ensure_loaded(absolute_file_path)
-        session = self.sessions[file_key]
+        session = self._get_session(absolute_file_path)
 
         if not isinstance(pattern, str) or not pattern.strip():
             raise ValueError(
@@ -360,8 +420,7 @@ class DiffChunkTools:
 
     def get_file_diff(self, absolute_file_path: str, file_path: str) -> str:
         """Extract the diff for a single file from a loaded diff."""
-        file_key = self._ensure_loaded(absolute_file_path)
-        session = self.sessions[file_key]
+        session = self._get_session(absolute_file_path)
 
         if session.empty_reason is not None:
             raise ValueError(
