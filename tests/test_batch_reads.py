@@ -381,6 +381,19 @@ class TestBatchRenameParity:
 
         assert batched["files"][0]["diff"] == single
 
+    def test_wildcard_coalesces_rename_sides(self, tools, rename_diff_path):
+        """A wildcard matching both rename sides returns the diff once."""
+        result = tools.get_file_diffs(rename_diff_path, ["*.py"])
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        assert [f["path"] for f in result["files"]] == ["legacy_service.py"]
+        assert result["files"][0]["diff"].startswith(
+            "diff --git a/legacy_service.py b/modern_service.py"
+        )
+        assert "@@ -1,2 +1,3 @@" in result["files"][0]["diff"]
+
     def test_batch_resolves_both_rename_sides(self, tools, rename_diff_path):
         result = tools.get_file_diffs(
             rename_diff_path, ["legacy_service.py", "modern_service.py"]

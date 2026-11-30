@@ -9,6 +9,10 @@ on:
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    env:
+      # Make uv honor setup-python: the repo .python-version pin would
+      # otherwise silently override the matrix everywhere.
+      UV_PYTHON: ${{ matrix.python-version }}
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
@@ -47,6 +51,8 @@ jobs:
   test-server-startup:
     runs-on: ubuntu-latest
     needs: test
+    env:
+      UV_PYTHON: "3.11"
 
     steps:
     - name: Checkout code
@@ -83,6 +89,8 @@ jobs:
   coverage:
     runs-on: ubuntu-latest
     needs: test
+    env:
+      UV_PYTHON: "3.11"
 
     steps:
     - name: Checkout code

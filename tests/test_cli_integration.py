@@ -174,9 +174,16 @@ class TestCLIIntegration:
             assert "Server shutdown requested" in stderr
 
         except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
             pytest.fail("Server did not shutdown gracefully on KeyboardInterrupt")
+        finally:
+            # Clean shutdown even when readiness fails (mirrors the basic test)
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def test_cli_server_startup_messages(self):
         """Test CLI displays expected startup messages."""
@@ -206,6 +213,15 @@ class TestCLIIntegration:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+        finally:
+            # Clean shutdown even when readiness fails (mirrors the basic test)
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
 
     def test_cli_module_import_success(self):
         """Test that the main module can be imported without errors."""

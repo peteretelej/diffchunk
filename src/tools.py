@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
 from typing import Any
 
@@ -134,6 +135,9 @@ class DiffChunkTools:
 
     def __init__(self):
         self.sessions: dict[str, DiffSession] = {}  # file_key -> session
+        # Sync tools dispatch on worker threads (mcp anyio.to_thread), so
+        # every sessions read/iterate/mutate holds this lock.
+        self._sessions_lock = threading.Lock()
         self.chunker = DiffChunker()
 
     def _canonical_path(self, absolute_file_path: str) -> str:
@@ -173,11 +177,13 @@ class DiffChunkTools:
         sessions through this accessor instead of direct sessions indexing.
         """
         key = self._get_file_key(absolute_file_path)
-        session = self.sessions.get(key)
+        with self._sessions_lock:
+            session = self.sessions.get(key)
         if session is None:
             self._load_diff_internal(absolute_file_path)
             key = self._get_file_key(absolute_file_path)  # Refresh after load
-            session = self.sessions.get(key)
+            with self._sessions_lock:
+                session = self.sessions.get(key)
         if session is None:
             raise ValueError(
                 f"No diff session available for {absolute_file_path} after reload"
@@ -293,7 +299,8 @@ class DiffChunkTools:
         # Store session (empty diffs store an empty session successfully)
         session.empty_reason = empty_reason
         file_key = self._get_file_key(absolute_file_path)
-        self.sessions[file_key] = session
+        with self._sessions_lock:
+            self.sessions[file_key] = session
 
         return session
 
@@ -522,22 +529,30 @@ class DiffChunkTools:
         resolved: list[str] = []
         not_found: list[str] = []
         seen: set[str] = set()
+        resolved_sections: list[list[str]] = []
         for request in file_paths:
             request = request.strip()
             matches = [f for f in all_files if f == request]
+            glob_matched = False
             if not matches:
                 matches = [f for f in all_files if f.lower() == request.lower()]
             if not matches:
                 matches = [
                     f for f in all_files if fnmatch.fnmatch(f.lower(), request.lower())
                 ]
+                glob_matched = True
             if not matches:
                 not_found.append(request)
                 continue
             for match in matches:
-                if match not in seen:
-                    seen.add(match)
-                    resolved.append(match)
+                if match in seen:
+                    continue
+                # Rename aliases share one section; a wildcard yields it once
+                if glob_matched and sections[match] in resolved_sections:
+                    continue
+                seen.add(match)
+                resolved.append(match)
+                resolved_sections.append(sections[match])
 
         # Add whole files in resolution order until the byte cap stops addition
         files_result: list[dict[str, Any]] = []
@@ -569,38 +584,45 @@ class DiffChunkTools:
     def unload_diff(self, absolute_file_path: str) -> dict[str, Any]:
         """Remove a loaded session; a never-loaded path is a no-op success.
 
-        Evicts every session under the path's canonical prefix, so a diff
-        file that changed since load (stale content-hash key) is unloaded,
-        and a deleted file is evicted honestly instead of missed.
+        Evicts every session whose key's path portion (before the final
+        '#') matches the path's canonical form, so a diff file that
+        changed since load (stale content-hash key) is unloaded, and a
+        deleted file is evicted honestly on POSIX instead of missed.
         """
-        prefix = f"{self._canonical_path(absolute_file_path)}#"
-        stale_keys = [key for key in self.sessions if key.startswith(prefix)]
-        for key in stale_keys:
-            del self.sessions[key]
+        canonical_path = self._canonical_path(absolute_file_path)
+        with self._sessions_lock:
+            stale_keys = [
+                key for key in self.sessions if key.rpartition("#")[0] == canonical_path
+            ]
+            for key in stale_keys:
+                del self.sessions[key]
+            remaining_sessions = len(self.sessions)
         return {
             "unloaded": bool(stale_keys),
             "file_path": absolute_file_path,
-            "remaining_sessions": len(self.sessions),
+            "remaining_sessions": remaining_sessions,
         }
 
     def get_current_overview(self) -> dict[str, Any]:
         """Get overview of all loaded diffs."""
-        if not self.sessions:
-            return {"loaded": False, "message": "No diffs currently loaded"}
+        with self._sessions_lock:
+            if not self.sessions:
+                return {"loaded": False, "message": "No diffs currently loaded"}
 
-        overviews = []
-        for session in self.sessions.values():
-            overviews.append(
-                {
-                    "file_path": session.file_path,
-                    "chunks": session.stats.chunks_count,
-                    "files": session.stats.total_files,
-                    "total_lines": session.stats.total_lines,
-                }
-            )
+            overviews = []
+            for session in self.sessions.values():
+                overviews.append(
+                    {
+                        "file_path": session.file_path,
+                        "chunks": session.stats.chunks_count,
+                        "files": session.stats.total_files,
+                        "total_lines": session.stats.total_lines,
+                    }
+                )
+            total_sessions = len(self.sessions)
 
         return {
             "loaded": True,
-            "total_sessions": len(self.sessions),
+            "total_sessions": total_sessions,
             "sessions": overviews,
         }

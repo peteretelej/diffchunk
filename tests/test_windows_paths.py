@@ -183,6 +183,28 @@ class TestGitBashPatternReplay:
         assert tools.find_chunks_for_files("/tmp/work.diff", "*.txt") == [1]
         assert tools.unload_diff("/tmp/work.diff")["unloaded"] is True
 
+    def test_hash_sibling_not_evicted_by_target_unload(
+        self, tools, tmp_path, monkeypatch
+    ):
+        """Unloading /tmp/report.diff leaves a '#' sibling's session alone."""
+        (tmp_path / "report.diff").write_text(GITBASH_DIFF, encoding="utf-8")
+        (tmp_path / "report.diff#copy.diff").write_text(DECOY_DIFF, encoding="utf-8")
+        monkeypatch.setattr(tools_module, "_on_windows", lambda: True)
+        monkeypatch.setenv("TEMP", str(tmp_path))
+        monkeypatch.setenv("TMP", str(tmp_path))
+
+        tools.load_diff("/tmp/report.diff")
+        tools.load_diff("/tmp/report.diff#copy.diff")
+        assert len(tools.sessions) == 2
+
+        result = tools.unload_diff("/tmp/report.diff")
+
+        assert result["unloaded"] is True
+        assert result["remaining_sessions"] == 1
+        assert len(tools.sessions) == 1
+        chunks = tools.list_chunks("/tmp/report.diff#copy.diff")["chunks"]
+        assert chunks[0]["files"] == ["decoy.txt"]
+
 
 class TestAccessorRetrofit:
     @pytest.mark.parametrize(("tool_name", "invoke"), LEGACY_READS)
