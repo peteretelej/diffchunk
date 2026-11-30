@@ -529,7 +529,8 @@ class DiffChunkTools:
         resolved: list[str] = []
         not_found: list[str] = []
         seen: set[str] = set()
-        resolved_sections: list[list[str]] = []
+        resolved_views: list[list[str]] = []
+        delivered: set[int] = set()
         for request in file_paths:
             request = request.strip()
             matches = [f for f in all_files if f == request]
@@ -547,19 +548,32 @@ class DiffChunkTools:
             for match in matches:
                 if match in seen:
                     continue
-                # Rename aliases share one section; a wildcard yields it once
-                if glob_matched and sections[match] in resolved_sections:
-                    continue
+                if glob_matched:
+                    # One parser section covers every name of a rename, and
+                    # the parser yields the same content object for each; a
+                    # wildcard delivers each section once, under the first
+                    # name that carries it, so a name whose sections were all
+                    # delivered already drops instead of eating the byte cap
+                    view = [
+                        section
+                        for section in sections[match]
+                        if id(section) not in delivered
+                    ]
+                    if not view:
+                        continue
+                    delivered.update(id(section) for section in view)
+                else:
+                    view = sections[match]
                 seen.add(match)
                 resolved.append(match)
-                resolved_sections.append(sections[match])
+                resolved_views.append(view)
 
         # Add whole files in resolution order until the byte cap stops addition
         files_result: list[dict[str, Any]] = []
         omitted: list[str] = []
         truncated = False
-        for target in resolved:
-            diff = "\n\n".join(sections[target])
+        for target, view in zip(resolved, resolved_views):
+            diff = "\n\n".join(view)
             files_result.append(
                 {
                     "path": target,

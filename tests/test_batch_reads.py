@@ -408,6 +408,89 @@ class TestBatchRenameParity:
         assert result["omitted"] == []
 
 
+# Rename diff whose b-side name gains a second section of its own: the
+# shared rename section S1 indexes under both names while the follow-up
+# section S2 lands only on modern_service.py, so the per-name section
+# lists diverge ([S1] vs [S1, S2])
+RENAME_SECOND_SECTION_DIFF = """\
+diff --git a/legacy_service.py b/modern_service.py
+similarity index 82%
+rename from legacy_service.py
+rename to modern_service.py
+@@ -1,2 +1,3 @@
+ existing line
++added after rename
+diff --git a/modern_service.py b/modern_service.py
+index 2222222..3333333 100644
+--- a/modern_service.py
++++ b/modern_service.py
+@@ -4,2 +5,3 @@
+ context three
++second addition
+ context four
+"""
+
+
+class TestBatchRenameSectionDedupe:
+    """Wildcard dedupe tracks individual sections, not per-name lists."""
+
+    @pytest.fixture
+    def rename_second_diff_path(self, tmp_path):
+        return write_diff(
+            tmp_path, "rename_second_section.diff", RENAME_SECOND_SECTION_DIFF
+        )
+
+    def test_wildcard_dedupes_shared_section_when_lists_diverge(
+        self, tools, rename_second_diff_path
+    ):
+        """A wildcard delivers S1 once (a-side) and S2 once (b-side)."""
+        result = tools.get_file_diffs(rename_second_diff_path, ["*.py"])
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        entries = result["files"]
+        assert [entry["path"] for entry in entries] == [
+            "legacy_service.py",
+            "modern_service.py",
+        ]
+        # S1 rides the a-side entry alone, with no b-side sections attached
+        assert entries[0]["diff"].startswith(
+            "diff --git a/legacy_service.py b/modern_service.py"
+        )
+        assert "second addition" not in entries[0]["diff"]
+        # S2 rides the b-side entry alone, with no repeat of S1 content
+        assert entries[1]["diff"].startswith(
+            "diff --git a/modern_service.py b/modern_service.py"
+        )
+        assert "added after rename" not in entries[1]["diff"]
+        assert "second addition" in entries[1]["diff"]
+        # No duplicated S1 across the whole response
+        joined = entries[0]["diff"] + entries[1]["diff"]
+        assert joined.count("existing line") == 1
+        assert joined.count("added after rename") == 1
+
+    def test_exact_request_of_both_names_keeps_full_sections(
+        self, tools, rename_second_diff_path
+    ):
+        """Explicitly requesting both rename sides bypasses wildcard dedupe."""
+        result = tools.get_file_diffs(
+            rename_second_diff_path, ["legacy_service.py", "modern_service.py"]
+        )
+
+        assert result["not_found"] == []
+        paths = [entry["path"] for entry in result["files"]]
+        assert paths == ["legacy_service.py", "modern_service.py"]
+        for entry in result["files"]:
+            assert entry["diff"] == tools.get_file_diff(
+                rename_second_diff_path, entry["path"]
+            )
+        # The b-side entry carries its whole section list, S1 and S2
+        assert "second addition" in result["files"][1]["diff"]
+        assert result["truncated"] is False
+        assert result["omitted"] == []
+
+
 MULTI_SECTION_DIFF = """\
 diff --git a/app_config.py b/app_config.py
 index 1111111..2222222 100644
