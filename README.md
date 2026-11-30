@@ -190,7 +190,7 @@ load_diff(
     max_chunk_lines=2000,
     include_patterns="*.py,*.js",
     exclude_patterns="*test*",
-    context_lines=2
+    context_lines=2,
 )
 ```
 
@@ -259,6 +259,22 @@ This composes with `format` - context is reduced at load time, then formatting i
 - Efficiently handles 100k+ line diffs
 - Memory efficient streaming
 - Auto-reload on file changes
+
+## Stability and Versioning
+
+diffchunk is stable (`Development Status :: 5 - Production/Stable`) and follows semantic versioning. CI tests the release floor on Python 3.10. Starting with 1.0.0, the following surface is locked:
+
+- **Tool names**: `load_diff`, `list_chunks`, `get_chunk`, `find_chunks_for_files`, `get_file_diff`, `get_file_diffs`, `unload_diff`
+- **Parameter names**: including `load_diff`'s optional parameters (`max_chunk_lines`, `max_chunk_bytes`, `skip_trivial`, `skip_generated`, `include_patterns`, `exclude_patterns`, `context_lines`) and `get_chunk`'s `format`
+- **Environment variables**: `DIFFCHUNK_MAX_CHUNK_BYTES` and `DIFFCHUNK_MAX_OUTPUT_BYTES`
+- **Output shapes**: JSON result structures, including the structured empty-diff results (`empty`/`reason` fields), the `get_file_diffs` batch envelope (`files`, `not_found`, `omitted`, `truncated`, `bytes`), and the `unload_diff` result (`unloaded`, `file_path`, `remaining_sessions`)
+- **Error strings**: tools-layer error text, including delivery by the server as `Error executing tool <name>: <message>`
+
+Semver policy: any change to the locked surface is breaking and ships in a major version; additive surface (new tools or new optional parameters) ships in a minor version; fixes ship in patch versions.
+
+Maintenance note: this repository's dependabot config excludes major-version updates, so a security fix that ships only as a major arrives via a manual, owner-run version bump.
+
+See [Design](docs/design.md) for the design-level statement of this contract.
 
 ## Documentation
 

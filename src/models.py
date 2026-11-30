@@ -3,7 +3,7 @@
 import fnmatch
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, List
+from typing import Any
 
 
 def estimate_tokens(content: str) -> int:
@@ -44,13 +44,13 @@ class ChunkInfo:
     """Information about a diff chunk."""
 
     chunk_number: int
-    files: List[str]
+    files: list[str]
     line_count: int
     summary: str
     token_count: int = 0
     parent_file: str | None = None
     sub_chunk_index: int | None = None
-    file_details: List[Dict[str, Any]] = field(default_factory=list)
+    file_details: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -59,12 +59,12 @@ class DiffChunk:
 
     number: int
     content: str
-    files: List[str]
+    files: list[str]
     line_count: int
     parent_file: str | None = None
     sub_chunk_index: int | None = None
-    file_line_counts: Dict[str, int] = field(default_factory=dict)
-    file_change_counts: Dict[str, tuple[int, int]] = field(default_factory=dict)
+    file_line_counts: dict[str, int] = field(default_factory=dict)
+    file_change_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
 
 
 class DiffSession:
@@ -72,8 +72,8 @@ class DiffSession:
 
     def __init__(self, file_path: str):
         self.file_path = file_path
-        self.chunks: List[DiffChunk] = []
-        self.file_to_chunks: Dict[str, List[int]] = {}
+        self.chunks: list[DiffChunk] = []
+        self.file_to_chunks: dict[str, list[int]] = {}
         self.stats: DiffStats = DiffStats(0, 0, 0)
         # Set when the diff is empty or fully filtered; None means non-empty
         self.empty_reason: str | None = None
@@ -123,7 +123,7 @@ class DiffSession:
             )
         return None
 
-    def list_chunk_infos(self) -> List[ChunkInfo]:
+    def list_chunk_infos(self) -> list[ChunkInfo]:
         """Get info for all chunks."""
         infos = []
         for i in range(len(self.chunks)):
@@ -132,7 +132,7 @@ class DiffSession:
                 infos.append(info)
         return infos
 
-    def find_chunks_for_files(self, pattern: str) -> List[int]:
+    def find_chunks_for_files(self, pattern: str) -> list[int]:
         """Find chunk numbers containing files matching pattern."""
         matching_chunks = set()
 

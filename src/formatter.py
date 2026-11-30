@@ -2,7 +2,6 @@
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional
 
 from .models import FormatMode
 
@@ -13,16 +12,16 @@ class HunkLine:
 
     type: str  # "context", "added", "removed"
     text: str  # Line content without +/- prefix
-    old_line: Optional[int]  # Line number in old file
-    new_line: Optional[int]  # Line number in new file
+    old_line: int | None  # Line number in old file
+    new_line: int | None  # Line number in new file
 
 
 @dataclass
 class Hunk:
     """A parsed diff hunk with line-level detail."""
 
-    lines: List[HunkLine]
-    function_context: Optional[str]  # From @@ trailing text
+    lines: list[HunkLine]
+    function_context: str | None  # From @@ trailing text
 
 
 @dataclass
@@ -30,14 +29,14 @@ class FileSection:
     """A file's diff content split into hunks."""
 
     path: str
-    hunks: List[Hunk]
+    hunks: list[Hunk]
 
 
 # Regex for @@ header: @@ -old_start[,old_count] +new_start[,new_count] @@ [context]
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 
 
-def _parse_hunk_header(line: str) -> Optional[tuple]:
+def _parse_hunk_header(line: str) -> tuple | None:
     """Parse an @@ header line into (old_start, new_start, function_context).
 
     Returns None if the line is not a valid hunk header.
@@ -52,16 +51,16 @@ def _parse_hunk_header(line: str) -> Optional[tuple]:
     return old_start, new_start, func_ctx
 
 
-def _parse_file_sections(content: str) -> List[FileSection]:
+def _parse_file_sections(content: str) -> list[FileSection]:
     """Split chunk content into file sections and their hunks."""
-    sections: List[FileSection] = []
+    sections: list[FileSection] = []
     # Strip trailing newline to avoid spurious empty context line at end
     lines = content.rstrip("\n").split("\n")
 
-    current_path: Optional[str] = None
-    current_hunks: List[Hunk] = []
-    current_hunk_lines: List[HunkLine] = []
-    current_func_ctx: Optional[str] = None
+    current_path: str | None = None
+    current_hunks: list[Hunk] = []
+    current_hunk_lines: list[HunkLine] = []
+    current_func_ctx: str | None = None
     old_line = 0
     new_line = 0
     in_hunk = False  # True after we've seen a @@ header for the current file
@@ -144,7 +143,7 @@ def _parse_file_sections(content: str) -> List[FileSection]:
     return sections
 
 
-def _build_new_hunk(hunk: Hunk) -> List[str]:
+def _build_new_hunk(hunk: Hunk) -> list[str]:
     """Build __new hunk__ lines: context + added, with new-file line numbers."""
     result = []
     for hl in hunk.lines:
@@ -157,7 +156,7 @@ def _build_new_hunk(hunk: Hunk) -> List[str]:
     return result
 
 
-def _build_old_hunk(hunk: Hunk) -> List[str]:
+def _build_old_hunk(hunk: Hunk) -> list[str]:
     """Build __old hunk__ lines: context + removed, no line numbers."""
     result = []
     for hl in hunk.lines:
@@ -170,7 +169,7 @@ def _build_old_hunk(hunk: Hunk) -> List[str]:
     return result
 
 
-def _hunk_header(label: str, func_ctx: Optional[str]) -> str:
+def _hunk_header(label: str, func_ctx: str | None) -> str:
     """Build a hunk header like '__new hunk__ | func' or just '__new hunk__'."""
     if func_ctx:
         return f"{label} | {func_ctx}"
@@ -187,7 +186,7 @@ def _has_added_or_context_lines(hunk: Hunk) -> bool:
     return any(hl.type in ("added", "context") for hl in hunk.lines)
 
 
-def _format_annotated(content: str, chunk_files: List[str]) -> str:
+def _format_annotated(content: str, chunk_files: list[str]) -> str:
     """Format chunk content into annotated format with line numbers and hunk separation."""
     sections = _parse_file_sections(content)
 
@@ -195,7 +194,7 @@ def _format_annotated(content: str, chunk_files: List[str]) -> str:
         # No parseable diff content, return as-is
         return content
 
-    output_parts: List[str] = []
+    output_parts: list[str] = []
 
     for section in sections:
         output_parts.append(f"## File: '{section.path}'")
@@ -214,7 +213,7 @@ def _format_annotated(content: str, chunk_files: List[str]) -> str:
     return "\n".join(output_parts)
 
 
-def _format_compact(content: str, chunk_files: List[str]) -> str:
+def _format_compact(content: str, chunk_files: list[str]) -> str:
     """Format chunk content into compact format: only new hunks (context + added lines).
 
     Omits removed lines and __old hunk__ sections entirely.
@@ -225,7 +224,7 @@ def _format_compact(content: str, chunk_files: List[str]) -> str:
     if not sections:
         return content
 
-    output_parts: List[str] = []
+    output_parts: list[str] = []
 
     for section in sections:
         output_parts.append(f"## File: '{section.path}'")
@@ -240,7 +239,7 @@ def _format_compact(content: str, chunk_files: List[str]) -> str:
     return "\n".join(output_parts)
 
 
-def format_chunk(content: str, mode: FormatMode, chunk_files: List[str]) -> str:
+def format_chunk(content: str, mode: FormatMode, chunk_files: list[str]) -> str:
     """Format chunk content according to the specified mode.
 
     Args:

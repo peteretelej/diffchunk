@@ -3,7 +3,7 @@
 import fnmatch
 import logging
 import re
-from typing import List, Tuple, Iterator
+from collections.abc import Iterator
 
 logger = logging.getLogger("diffchunk")
 
@@ -20,15 +20,15 @@ class DiffParser:
             r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
         )
 
-    def parse_diff_file(self, file_path: str) -> Iterator[Tuple[List[str], str]]:
+    def parse_diff_file(self, file_path: str) -> Iterator[tuple[list[str], str]]:
         """Parse a diff file and yield (files, content) tuples."""
         lines = self._read_diff_file(file_path)
 
         if not lines:
             return
 
-        current_files: List[str] = []
-        current_content: List[str] = []
+        current_files: list[str] = []
+        current_content: list[str] = []
 
         for line in lines:
             line = line.rstrip("\n\r")
@@ -55,13 +55,9 @@ class DiffParser:
 
         for line in lines:
             # Skip metadata lines
-            if (
-                line.startswith("diff ")
-                or line.startswith("index ")
-                or line.startswith("+++")
-                or line.startswith("---")
-                or self.hunk_header_pattern.match(line)
-            ):
+            if line.startswith(
+                ("diff ", "index ", "+++", "---")
+            ) or self.hunk_header_pattern.match(line):
                 continue
 
             # Check actual changes
@@ -87,7 +83,7 @@ class DiffParser:
                 removed += 1
         return added, removed
 
-    def is_generated_file(self, files: List[str]) -> bool:
+    def is_generated_file(self, files: list[str]) -> bool:
         """Check if files are likely generated/build artifacts."""
         generated_patterns = [
             ".lock",
@@ -117,9 +113,9 @@ class DiffParser:
 
     def should_include_file(
         self,
-        files: List[str],
-        include_patterns: List[str] | None = None,
-        exclude_patterns: List[str] | None = None,
+        files: list[str],
+        include_patterns: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
     ) -> bool:
         """Check if files should be included based on patterns."""
 
@@ -140,14 +136,14 @@ class DiffParser:
 
         return True  # Include by default if no patterns specified
 
-    def _read_diff_file(self, file_path: str) -> List[str]:
+    def _read_diff_file(self, file_path: str) -> list[str]:
         """Read diff file with encoding detection."""
         import chardet
 
         # Detect encoding from sample
         with open(file_path, "rb") as f:
             sample = f.read(8192)
-        result = chardet.detect(sample)
+        result = chardet.detect(sample, exclude_encodings=["utf-7"])
 
         # Use detected encoding if confident, otherwise UTF-8
         encoding = (
@@ -169,8 +165,7 @@ class DiffParser:
                 content = f.read()
 
         # Strip BOM if present
-        if content.startswith("\ufeff"):
-            content = content[1:]
+        content = content.removeprefix("\ufeff")
 
         return content.splitlines(keepends=True)
 
@@ -258,10 +253,9 @@ class DiffParser:
 
             # Also keep meta lines adjacent to kept lines
             for i, (line_type, _) in enumerate(classified):
-                if line_type == "meta":
-                    # Keep if adjacent to a kept line
-                    if (i - 1 in keep) or (i + 1 in keep):
-                        keep.add(i)
+                # Keep if adjacent to a kept line
+                if line_type == "meta" and ((i - 1 in keep) or (i + 1 in keep)):
+                    keep.add(i)
 
             marked = [
                 (line_type, text, i in keep)
@@ -320,7 +314,7 @@ class DiffParser:
 
             for i in range(1, len(positions)):
                 prev_type, _, prev_old, prev_new = positions[i - 1]
-                curr_type, _, curr_old, curr_new = positions[i]
+                _curr_type, _, curr_old, curr_new = positions[i]
 
                 # Expected next positions
                 exp_old = prev_old + (1 if prev_type in ("context", "remove") else 0)

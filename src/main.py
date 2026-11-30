@@ -49,7 +49,7 @@ MCP Client Configuration:
     except (KeyboardInterrupt, asyncio.CancelledError):
         print("Server shutdown requested", file=sys.stderr)
         sys.exit(0)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - report any startup failure and exit non-zero
         print(f"Error starting diffchunk MCP server: {e}", file=sys.stderr)
         sys.exit(1)
 

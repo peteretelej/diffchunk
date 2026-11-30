@@ -1,12 +1,15 @@
 """MCP server implementation for diffchunk."""
 
+import functools
 import json
 import logging
 import os
 import sys
-from typing import Annotated, Optional
+from collections.abc import Callable
+from typing import Annotated, Any, TypeVar, cast
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -19,8 +22,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger("diffchunk")
 
-mcp = FastMCP("diffchunk")
+mcp = MCPServer("diffchunk")
 tools = DiffChunkTools()
+
+F = TypeVar("F", bound=Callable[..., str])
+
+
+def _register_tool(annotations: ToolAnnotations) -> Callable[[F], F]:
+    """Register a tool, surfacing tools-layer ValueError text as ToolError (2.x masks other exceptions server-side)."""
+
+    def apply(func: F) -> F:
+        @functools.wraps(func)
+        def wrapper(*args: Any, **kwargs: Any) -> str:
+            try:
+                return func(*args, **kwargs)
+            except ValueError as e:
+                raise ToolError(str(e)) from e
+
+        registered = cast(
+            F, mcp.tool(annotations=annotations, structured_output=False)(wrapper)
+        )
+        return registered
+
+    return apply
 
 
 @mcp.resource("diffchunk://current")
@@ -29,7 +53,7 @@ def current_overview() -> str:
     return json.dumps(tools.get_current_overview(), indent=2)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def load_diff(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file to load")
@@ -38,7 +62,7 @@ def load_diff(
         int, Field(description="Maximum lines per chunk")
     ] = 1000,
     max_chunk_bytes: Annotated[
-        Optional[int],
+        int | None,
         Field(
             description="Maximum UTF-8 bytes per chunk (default: 12000, env DIFFCHUNK_MAX_CHUNK_BYTES)"
         ),
@@ -50,15 +74,15 @@ def load_diff(
         bool, Field(description="Skip generated files and build artifacts")
     ] = True,
     include_patterns: Annotated[
-        Optional[str],
+        str | None,
         Field(description="Comma-separated glob patterns for files to include"),
     ] = None,
     exclude_patterns: Annotated[
-        Optional[str],
+        str | None,
         Field(description="Comma-separated glob patterns for files to exclude"),
     ] = None,
     context_lines: Annotated[
-        Optional[int],
+        int | None,
         Field(
             description="Number of context lines around each change (default: keep all from diff file)"
         ),
@@ -80,7 +104,7 @@ def load_diff(
     return json.dumps(result, indent=2)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def list_chunks(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -93,7 +117,7 @@ def list_chunks(
     return json.dumps(result, indent=2)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def get_chunk(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -125,7 +149,7 @@ def get_chunk(
     return result
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def find_chunks_for_files(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -151,7 +175,7 @@ def find_chunks_for_files(
     return json.dumps(result)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def get_file_diff(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -175,7 +199,7 @@ def get_file_diff(
     return result
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def get_file_diffs(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -208,7 +232,7 @@ def get_file_diffs(
     return json.dumps(result, indent=2)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False), structured_output=False)
+@_register_tool(ToolAnnotations(readOnlyHint=False))  # type: ignore[call-arg]
 def unload_diff(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file to unload")

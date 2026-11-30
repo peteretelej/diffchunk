@@ -1,10 +1,10 @@
 """Tests for get_file_diff tool and per-file line counts in list_chunks."""
 
-import tempfile
 import os
+import tempfile
+from pathlib import Path
 
 import pytest
-from pathlib import Path
 
 from src.tools import DiffChunkTools
 

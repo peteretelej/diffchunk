@@ -1,7 +1,7 @@
 """Parser edge case integration tests."""
 
-import tempfile
 import os
+import tempfile
 
 import pytest
 

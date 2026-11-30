@@ -1,0 +1,7 @@
+diff --git a/README.md b/README.md
+index e5f6a7b..b8a7f6e 100644
+--- a/README.md
++++ b/README.md
+@@ -1,2 +1,3 @@
+ sample project readme
++contact: alice+lists@example.com or bob@example.com
