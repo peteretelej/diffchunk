@@ -132,7 +132,7 @@ def get_file_diffs(
 
 **Returns:** Dictionary with:
 
-- `files` – `[{"path": str, "diff": str, "lines": int}, ...]` in requested order (deduped). `diff` is the complete `diff --git` section, joined across sections when a file has several; files are never truncated mid-content.
+- `files` – `[{"path": str, "diff": str, "lines": int}, ...]` in requested order (deduped). `diff` is the complete `diff --git` section, joined across sections when a file has several; files are never truncated mid-content. An explicitly requested path always carries its complete section list, even when a wildcard earlier in the same request delivered part of it under a different entry; wildcards still deliver each shared section once. For a rename matched by a wildcard, the entry is reported under the first name that carries its content (the pre-rename side); `list_chunks` reports the post-rename side as the canonical file name.
 - `not_found` – Requested paths that matched nothing.
 - `omitted` – Found-but-dropped paths when the byte cap stopped addition (whole files only). `truncated` is true iff `omitted` is non-empty.
 - `bytes` – Encoded size of the returned `files` payload.
