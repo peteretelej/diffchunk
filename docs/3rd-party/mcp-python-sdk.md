@@ -745,12 +745,12 @@ mcp = FastMCP("My App")
 # Mount the SSE server to the existing ASGI server
 app = Starlette(
     routes=[
-        Mount('/', app=mcp.sse_app()),
+        Mount("/", app=mcp.sse_app()),
     ]
 )
 
 # or dynamically mount as host
-app.router.routes.append(Host('mcp.acme.corp', app=mcp.sse_app()))
+app.router.routes.append(Host("mcp.acme.corp", app=mcp.sse_app()))
 ```
 
 When mounting multiple MCP servers under different paths, you can configure the mount path in several ways:

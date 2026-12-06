@@ -6,18 +6,20 @@ import json
 import logging
 import os
 import shutil
+import threading
 import time
-from typing import Dict, Any, List, Optional
-from .models import DiffSession, FormatMode, byte_size
+from typing import Any
+
 from .chunker import DEFAULT_MAX_CHUNK_BYTES, DiffChunker, EmptyDiffError
 from .formatter import format_chunk
+from .models import DiffSession, FormatMode, byte_size
 
 logger = logging.getLogger("diffchunk")
 
 DEFAULT_MAX_OUTPUT_BYTES = 19_000
 
 
-def _resolve_max_chunk_bytes(explicit: Optional[int]) -> int:
+def _resolve_max_chunk_bytes(explicit: int | None) -> int:
     """Resolve the per-chunk byte budget: param > env var > default."""
     if explicit is not None:
         if not isinstance(explicit, int) or explicit <= 0:
@@ -85,7 +87,7 @@ def _is_windows_tmp_request(absolute_file_path: str) -> bool:
     return _on_windows() and absolute_file_path.replace("\\", "/").startswith("/tmp/")
 
 
-def _map_windows_tmp_path(absolute_file_path: str) -> Optional[str]:
+def _map_windows_tmp_path(absolute_file_path: str) -> str | None:
     """Resolve a Git Bash /tmp request onto an existing Windows temp location.
 
     Git Bash agents pass POSIX-absolute /tmp paths whose files actually live
@@ -98,7 +100,7 @@ def _map_windows_tmp_path(absolute_file_path: str) -> Optional[str]:
     if not _is_windows_tmp_request(absolute_file_path):
         return None
     remainder = absolute_file_path[len("/tmp/") :]
-    roots: List[str] = []
+    roots: list[str] = []
     for env_name in ("TEMP", "TMP"):
         value = os.environ.get(env_name)
         if value and value not in roots:
@@ -132,24 +134,34 @@ class DiffChunkTools:
     """MCP tools for diff chunk navigation."""
 
     def __init__(self):
-        self.sessions: Dict[str, DiffSession] = {}  # file_key -> session
+        self.sessions: dict[str, DiffSession] = {}  # file_key -> session
+        # Sync tools dispatch on worker threads (mcp anyio.to_thread), so
+        # every sessions read/iterate/mutate holds this lock.
+        self._sessions_lock = threading.Lock()
         self.chunker = DiffChunker()
 
-    def _get_file_key(self, absolute_file_path: str) -> str:
-        """Generate unique key from canonical path + content hash."""
-        # Canonicalize the path; Git Bash /tmp requests map to their Windows
-        # location so the key stays stable across resolution changes
+    def _canonical_path(self, absolute_file_path: str) -> str:
+        """Canonicalize a path without requiring the file to exist.
+
+        Git Bash /tmp requests map to their Windows location so the key
+        stays stable across resolution changes.
+        """
         canonical_path = os.path.realpath(os.path.expanduser(absolute_file_path))
         if not os.path.exists(canonical_path):
             mapped = _map_windows_tmp_path(absolute_file_path)
             if mapped is not None:
                 canonical_path = os.path.realpath(mapped)
+        return canonical_path
+
+    def _get_file_key(self, absolute_file_path: str) -> str:
+        """Generate unique key from canonical path + content hash."""
+        canonical_path = self._canonical_path(absolute_file_path)
 
         # Read file content and compute hash
         try:
             with open(canonical_path, "rb") as f:
                 content_hash = hashlib.sha256(f.read()).hexdigest()[:16]  # Short hash
-        except (OSError, IOError) as e:
+        except OSError as e:
             if not os.path.exists(canonical_path) and _is_windows_tmp_request(
                 absolute_file_path
             ):
@@ -165,11 +177,13 @@ class DiffChunkTools:
         sessions through this accessor instead of direct sessions indexing.
         """
         key = self._get_file_key(absolute_file_path)
-        session = self.sessions.get(key)
+        with self._sessions_lock:
+            session = self.sessions.get(key)
         if session is None:
             self._load_diff_internal(absolute_file_path)
             key = self._get_file_key(absolute_file_path)  # Refresh after load
-            session = self.sessions.get(key)
+            with self._sessions_lock:
+                session = self.sessions.get(key)
         if session is None:
             raise ValueError(
                 f"No diff session available for {absolute_file_path} after reload"
@@ -182,10 +196,10 @@ class DiffChunkTools:
         max_chunk_lines: int = 1000,
         skip_trivial: bool = True,
         skip_generated: bool = True,
-        include_patterns: Optional[str] = None,
-        exclude_patterns: Optional[str] = None,
-        context_lines: Optional[int] = None,
-        max_chunk_bytes: Optional[int] = None,
+        include_patterns: str | None = None,
+        exclude_patterns: str | None = None,
+        context_lines: int | None = None,
+        max_chunk_bytes: int | None = None,
     ) -> DiffSession:
         """Internal method to load and parse a diff file."""
         # Validate inputs
@@ -201,9 +215,10 @@ class DiffChunkTools:
 
         resolved_max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
 
-        if context_lines is not None:
-            if not isinstance(context_lines, int) or context_lines < 0:
-                raise ValueError("context_lines must be a non-negative integer or None")
+        if context_lines is not None and (
+            not isinstance(context_lines, int) or context_lines < 0
+        ):
+            raise ValueError("context_lines must be a non-negative integer or None")
 
         # Canonicalize path
         resolved_file_path = os.path.realpath(os.path.expanduser(absolute_file_path))
@@ -284,7 +299,8 @@ class DiffChunkTools:
         # Store session (empty diffs store an empty session successfully)
         session.empty_reason = empty_reason
         file_key = self._get_file_key(absolute_file_path)
-        self.sessions[file_key] = session
+        with self._sessions_lock:
+            self.sessions[file_key] = session
 
         return session
 
@@ -294,11 +310,11 @@ class DiffChunkTools:
         max_chunk_lines: int = 1000,
         skip_trivial: bool = True,
         skip_generated: bool = True,
-        include_patterns: Optional[str] = None,
-        exclude_patterns: Optional[str] = None,
-        context_lines: Optional[int] = None,
-        max_chunk_bytes: Optional[int] = None,
-    ) -> Dict[str, Any]:
+        include_patterns: str | None = None,
+        exclude_patterns: str | None = None,
+        context_lines: int | None = None,
+        max_chunk_bytes: int | None = None,
+    ) -> dict[str, Any]:
         """Load and parse a diff file into chunks."""
         session = self._load_diff_internal(
             absolute_file_path=absolute_file_path,
@@ -324,7 +340,7 @@ class DiffChunkTools:
             result["reason"] = session.empty_reason
         return result
 
-    def list_chunks(self, absolute_file_path: str) -> Dict[str, Any]:
+    def list_chunks(self, absolute_file_path: str) -> dict[str, Any]:
         """List all chunks with their metadata."""
         session = self._get_session(absolute_file_path)
 
@@ -405,7 +421,7 @@ class DiffChunkTools:
 
         return _apply_output_guard(output)
 
-    def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> List[int]:
+    def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> list[int]:
         """Find chunks containing files matching the given pattern."""
         session = self._get_session(absolute_file_path)
 
@@ -473,9 +489,9 @@ class DiffChunkTools:
     def get_file_diffs(
         self,
         absolute_file_path: str,
-        file_paths: List[str],
+        file_paths: list[str],
         max_bytes: int = 20_000,
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """Extract the diffs for multiple files in one parse pass."""
         if not isinstance(file_paths, list) or not file_paths:
             raise ValueError("file_paths must be a non-empty list of non-empty strings")
@@ -501,38 +517,70 @@ class DiffChunkTools:
                 "reason": session.empty_reason,
             }
 
-        # One parse pass over the diff file serves every requested path
-        sections: Dict[str, List[str]] = {}
+        # One parse pass over the diff file serves every requested path;
+        # sections are indexed under every name they carry so a rename's
+        # a-side path resolves to the same content get_file_diff returns
+        sections: dict[str, list[str]] = {}
         for files, content in self.chunker.parser.parse_diff_file(session.file_path):
-            sections.setdefault(files[-1], []).append(content)
+            for name in files:
+                sections.setdefault(name, []).append(content)
 
         all_files = list(sections.keys())
-        resolved: List[str] = []
-        not_found: List[str] = []
-        seen: set[str] = set()
+        resolved: list[str] = []
+        not_found: list[str] = []
+        entry_index: dict[str, int] = {}
+        resolved_views: list[list[str]] = []
+        delivered: set[int] = set()
         for request in file_paths:
             request = request.strip()
             matches = [f for f in all_files if f == request]
+            glob_matched = False
             if not matches:
                 matches = [f for f in all_files if f.lower() == request.lower()]
             if not matches:
                 matches = [
                     f for f in all_files if fnmatch.fnmatch(f.lower(), request.lower())
                 ]
+                glob_matched = True
             if not matches:
                 not_found.append(request)
                 continue
             for match in matches:
-                if match not in seen:
-                    seen.add(match)
-                    resolved.append(match)
+                if match in entry_index:
+                    if not glob_matched:
+                        # An explicitly requested path always carries its
+                        # complete section list, so a request arriving after
+                        # a wildcard widens its existing entry instead of
+                        # deduping to a partial one; wildcard delivery of a
+                        # shared section stays once
+                        resolved_views[entry_index[match]] = sections[match]
+                    continue
+                if glob_matched:
+                    # One parser section covers every name of a rename, and
+                    # the parser yields the same content object for each; a
+                    # wildcard delivers each section once, under the first
+                    # name that carries it, so a name whose sections were all
+                    # delivered already drops instead of eating the byte cap
+                    view = [
+                        section
+                        for section in sections[match]
+                        if id(section) not in delivered
+                    ]
+                    if not view:
+                        continue
+                    delivered.update(id(section) for section in view)
+                else:
+                    view = sections[match]
+                entry_index[match] = len(resolved)
+                resolved.append(match)
+                resolved_views.append(view)
 
         # Add whole files in resolution order until the byte cap stops addition
-        files_result: List[Dict[str, Any]] = []
-        omitted: List[str] = []
+        files_result: list[dict[str, Any]] = []
+        omitted: list[str] = []
         truncated = False
-        for target in resolved:
-            diff = "\n\n".join(sections[target])
+        for target, view in zip(resolved, resolved_views):
+            diff = "\n\n".join(view)
             files_result.append(
                 {
                     "path": target,
@@ -554,34 +602,48 @@ class DiffChunkTools:
             "bytes": byte_size(json.dumps(files_result)),
         }
 
-    def unload_diff(self, absolute_file_path: str) -> Dict[str, Any]:
-        """Remove a loaded session; a never-loaded path is a no-op success."""
-        key = self._get_file_key(absolute_file_path)
-        removed = self.sessions.pop(key, None) is not None
+    def unload_diff(self, absolute_file_path: str) -> dict[str, Any]:
+        """Remove a loaded session; a never-loaded path is a no-op success.
+
+        Evicts every session whose key's path portion (before the final
+        '#') matches the path's canonical form, so a diff file that
+        changed since load (stale content-hash key) is unloaded, and a
+        deleted file is evicted honestly on POSIX instead of missed.
+        """
+        canonical_path = self._canonical_path(absolute_file_path)
+        with self._sessions_lock:
+            stale_keys = [
+                key for key in self.sessions if key.rpartition("#")[0] == canonical_path
+            ]
+            for key in stale_keys:
+                del self.sessions[key]
+            remaining_sessions = len(self.sessions)
         return {
-            "unloaded": removed,
+            "unloaded": bool(stale_keys),
             "file_path": absolute_file_path,
-            "remaining_sessions": len(self.sessions),
+            "remaining_sessions": remaining_sessions,
         }
 
-    def get_current_overview(self) -> Dict[str, Any]:
+    def get_current_overview(self) -> dict[str, Any]:
         """Get overview of all loaded diffs."""
-        if not self.sessions:
-            return {"loaded": False, "message": "No diffs currently loaded"}
+        with self._sessions_lock:
+            if not self.sessions:
+                return {"loaded": False, "message": "No diffs currently loaded"}
 
-        overviews = []
-        for file_key, session in self.sessions.items():
-            overviews.append(
-                {
-                    "file_path": session.file_path,
-                    "chunks": session.stats.chunks_count,
-                    "files": session.stats.total_files,
-                    "total_lines": session.stats.total_lines,
-                }
-            )
+            overviews = []
+            for session in self.sessions.values():
+                overviews.append(
+                    {
+                        "file_path": session.file_path,
+                        "chunks": session.stats.chunks_count,
+                        "files": session.stats.total_files,
+                        "total_lines": session.stats.total_lines,
+                    }
+                )
+            total_sessions = len(self.sessions)
 
         return {
             "loaded": True,
-            "total_sessions": len(self.sessions),
+            "total_sessions": total_sessions,
             "sessions": overviews,
         }

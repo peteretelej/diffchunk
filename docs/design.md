@@ -10,7 +10,11 @@ MCP server that chunks large diff files for efficient LLM navigation. Uses file-
 Diff File → Canonicalize Path → Hash Content → Cache Check → Parse → Filter → Chunk → Index → Tools
 ```
 
-The server uses FastMCP with module-level `@mcp.tool()` decorated sync functions (not a class). Resources use `@mcp.resource()`. Error handling is automatic: `ValueError` raised in any tool function is caught by FastMCP and returned as `CallToolResult(isError=True)`. All tools have `annotations={"readOnlyHint": True}` except `unload_diff`, which mutates session state and carries `readOnlyHint=False`; all tools set `structured_output=False` (to prevent `outputSchema` generation).
+The server uses the MCP SDK's `MCPServer` with module-level sync functions registered through a `_register_tool` helper that wraps `mcp.tool()` (not a class). Resources use `@mcp.resource()`. Error handling has an explicit boundary: `ValueError` raised in the tools layer is caught by the registration wrapper and re-raised as `ToolError` at the server layer; the server delivers the message to clients as `Error executing tool <name>: <message>`. Non-ToolError exceptions are masked server-side by the SDK. All tools carry `readOnlyHint=True` except `unload_diff`, which mutates session state and carries `readOnlyHint=False`; all tools set `structured_output=False` (to prevent `outputSchema` generation).
+
+## Stability Contract
+
+As of 1.0.0 the registered MCP surface is frozen under semver: tool names, parameter names and defaults, output shapes, and error strings are stable. A change to any locked element is a breaking (major) release; additive surface (new tools or optional parameters) is minor; fixes are patch. The locked surface is the seven registered tools (`load_diff`, `list_chunks`, `get_chunk`, `find_chunks_for_files`, `get_file_diff`, `get_file_diffs`, `unload_diff`) plus the `diffchunk://current` resource, the environment variables `DIFFCHUNK_MAX_CHUNK_BYTES` and `DIFFCHUNK_MAX_OUTPUT_BYTES`, and the error-delivery mechanism: since the 2.x migration, `ValueError` raised by the SDK-free tools layer is translated to `ToolError` at the server boundary (the `_register_tool` wrapper in `server.py`) and delivered to clients as `Error executing tool <name>: <message>`. The user-facing statement of this contract lives in the README's Stability and Versioning section.
 
 ## Tools
 
@@ -68,14 +72,16 @@ def list_chunks(absolute_file_path: str) -> Dict[str, Any]
       ],
       "lines": 165,
       "token_count": 412,
-      "summary": "2 files, 165 lines"
+      "summary": "2 files, 165 lines",
+      "parent_file": null,
+      "sub_chunk_index": null
     }
   ],
   "total_token_count": 412
 }
 ```
 
-Each `file_details` entry carries `path`, `lines` (non-empty line total), and `added`/`removed` counts from diff body lines (`+`/`-`); hunk headers and file metadata count toward neither.
+Each chunk entry always carries `parent_file` and `sub_chunk_index` (`null` except for sub-chunks of an oversized file). Each `file_details` entry carries `path`, `lines` (non-empty line total), and `added`/`removed` counts from diff body lines (`+`/`-`); hunk headers and file metadata count toward neither.
 
 ### get_chunk (Auto-loading)
 
@@ -126,7 +132,7 @@ def get_file_diffs(
 
 **Returns:** Dictionary with:
 
-- `files` – `[{"path": str, "diff": str, "lines": int}, ...]` in requested order (deduped). `diff` is the complete `diff --git` section, joined across sections when a file has several; files are never truncated mid-content.
+- `files` – `[{"path": str, "diff": str, "lines": int}, ...]` in requested order (deduped). `diff` is the complete `diff --git` section, joined across sections when a file has several; files are never truncated mid-content. An explicitly requested path always carries its complete section list, even when a wildcard earlier in the same request delivered part of it under a different entry; wildcards still deliver each shared section once. For a rename matched by a wildcard, the entry is reported under the first name that carries its content (the pre-rename side); `list_chunks` reports the post-rename side as the canonical file name.
 - `not_found` – Requested paths that matched nothing.
 - `omitted` – Found-but-dropped paths when the byte cap stopped addition (whole files only). `truncated` is true iff `omitted` is non-empty.
 - `bytes` – Encoded size of the returned `files` payload.
@@ -151,6 +157,8 @@ def get_current_overview() -> Dict[str, Any]
 
 **Returns:** Overview of all loaded diff sessions
 
+`get_current_overview` is not a callable tool; it is the handler behind the `diffchunk://current` resource (see Resources). Empty state returns `{"loaded": false, "message": "No diffs currently loaded"}`; with sessions loaded it returns `{"loaded": true, "total_sessions": int, "sessions": [{"file_path": str, "chunks": int, "files": int, "total_lines": int}, ...]}`.
+
 ## Data Models
 
 ```python
@@ -160,10 +168,15 @@ class DiffChunk:
     content: str
     files: List[str]
     line_count: int
-    parent_file: str | None = None        # For large file sub-chunks
-    sub_chunk_index: int | None = None    # Sub-chunk position
-    file_line_counts: Dict[str, int] = field(default_factory=dict)  # Per-file line counts
-    file_change_counts: Dict[str, tuple[int, int]] = field(default_factory=dict)  # Per-file (added, removed)
+    parent_file: str | None = None  # For large file sub-chunks
+    sub_chunk_index: int | None = None  # Sub-chunk position
+    file_line_counts: Dict[str, int] = field(
+        default_factory=dict
+    )  # Per-file line counts
+    file_change_counts: Dict[str, tuple[int, int]] = field(
+        default_factory=dict
+    )  # Per-file (added, removed)
+
 
 @dataclass
 class ChunkInfo:
@@ -171,17 +184,21 @@ class ChunkInfo:
     files: List[str]
     line_count: int
     summary: str
-    token_count: int = 0                                        # Estimated token count (len(content) // 4)
+    token_count: int = 0  # Estimated token count (len(content) // 4)
     parent_file: str | None = None
     sub_chunk_index: int | None = None
-    file_details: List[Dict[str, Any]] = field(default_factory=list)  # [{"path": str, "lines": int, "added": int, "removed": int}]
+    file_details: List[Dict[str, Any]] = field(
+        default_factory=list
+    )  # [{"path": str, "lines": int, "added": int, "removed": int}]
 
-@dataclass 
+
+@dataclass
 class DiffSession:
     file_path: str
     chunks: List[DiffChunk]
     file_to_chunks: Dict[str, List[int]]  # file_path -> chunk_numbers
     stats: DiffStats
+
 
 @dataclass
 class DiffStats:
@@ -220,14 +237,14 @@ class DiffStats:
 - Diff format verification
 - Graceful handling of malformed sections
 - Actionable error messages that guide LLMs to self-correct
-- `ValueError` automatically surfaces as `isError=True` through FastMCP
+- `ValueError` raised in the tools layer is translated to `ToolError` at the server boundary (the `_register_tool` wrapper) and delivered to clients as `Error executing tool <name>: <message>`
 
 ## Project Structure
 
 ```
 src/
 ├── main.py           # CLI entry point
-├── server.py         # MCP server (FastMCP module-level tools)
+├── server.py         # MCP server (MCPServer registrations, ToolError boundary)
 ├── tools.py          # MCP tools (DiffChunkTools)
 ├── models.py         # Data models (DiffStats, FormatMode, etc.)
 ├── parser.py         # Diff parsing (DiffParser) and context reduction
@@ -250,9 +267,9 @@ src/
 
 ```python
 class FormatMode(str, Enum):
-    RAW = "raw"          # Default - unmodified diff output
+    RAW = "raw"  # Default - unmodified diff output
     ANNOTATED = "annotated"  # Structured with line numbers and hunk separation
-    COMPACT = "compact"      # Token-efficient, new hunks only
+    COMPACT = "compact"  # Token-efficient, new hunks only
 ```
 
 `FormatMode` inherits from `str, Enum` so values compare directly with strings.

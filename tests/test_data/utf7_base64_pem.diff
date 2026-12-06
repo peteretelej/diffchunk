@@ -1,0 +1,8 @@
+diff --git a/certs/identity.pem b/certs/identity.pem
+index d4e5f6a..a7f6e5d 100644
+--- a/certs/identity.pem
++++ b/certs/identity.pem
+@@ -1,2 +1,4 @@
+ -----BEGIN CERTIFICATE-----
++MIIBabcd+efgh/ijklmnop0123456789QRStuVwxYz==TUlNRSBkYXRhIHdpdGggcGx1cw==
+ -----END CERTIFICATE-----

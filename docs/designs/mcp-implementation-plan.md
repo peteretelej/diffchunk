@@ -17,23 +17,26 @@ MCP Client → MCP Server → DiffSession → DiffParser → Chunks
 @dataclass
 class DiffStats:
     total_files: int
-    total_lines: int 
+    total_lines: int
     chunks_count: int
-    
-@dataclass  
+
+
+@dataclass
 class ChunkInfo:
     chunk_number: int
     files: List[str]
     line_count: int
     summary: str
-    
+
+
 @dataclass
 class DiffChunk:
     number: int
     content: str
     files: List[str]
     line_count: int
-    
+
+
 class DiffSession:
     file_path: str
     chunks: List[DiffChunk]

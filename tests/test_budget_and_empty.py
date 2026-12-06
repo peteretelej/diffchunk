@@ -52,7 +52,7 @@ class TestByteBudget:
         result = tools.load_diff(path)
         assert result["chunks"] >= 2
 
-        session = list(tools.sessions.values())[0]
+        session = next(iter(tools.sessions.values()))
         sizes = [len(chunk.content.encode("utf-8")) for chunk in session.chunks]
         assert all(size <= 12_000 for size in sizes)
 
@@ -73,7 +73,7 @@ class TestByteBudget:
         result = tools.load_diff(path)
         assert result["chunks"] == 1
 
-        chunk = list(tools.sessions.values())[0].chunks[0]
+        chunk = next(iter(tools.sessions.values())).chunks[0]
         # The hunk survives whole (parser strips the trailing newline)
         assert (
             len(chunk.content.encode("utf-8"))
@@ -126,7 +126,7 @@ class TestOutputGuard:
         path = write_diff(tmp_path, "replay.diff", single_hunk_body(300))
         result = tools.load_diff(path)
         assert result["chunks"] == 1
-        chunk = list(tools.sessions.values())[0].chunks[0]
+        chunk = next(iter(tools.sessions.values())).chunks[0]
         assert len(chunk.content.encode("utf-8")) > 12_000
 
         result = tools.get_chunk(path, 1, format="annotated")

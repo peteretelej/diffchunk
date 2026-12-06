@@ -224,6 +224,35 @@ class TestUnload:
         assert [f["path"] for f in result["files"]] == ["src/main.py"]
         assert tools.unload_diff(batch_diff_path)["unloaded"] is True
 
+    def test_unload_after_file_changed_evicts(self, tools, tmp_path):
+        """A stale content-hash key still evicts; next access reloads."""
+        path = write_diff(tmp_path, "changing.diff", BATCH_DIFF)
+        tools.load_diff(path)
+        write_diff(tmp_path, "changing.diff", BATCH_DIFF + "@@ -20,1 +21,1 @@\n+tail\n")
+
+        result = tools.unload_diff(path)
+
+        assert result["unloaded"] is True
+        assert result["remaining_sessions"] == 0
+        assert len(tools.sessions) == 0
+
+        # The accessor's reload-on-miss semantics are preserved
+        reloaded = tools.get_file_diffs(path, ["src/main.py"])
+        assert [f["path"] for f in reloaded["files"]] == ["src/main.py"]
+        assert len(tools.sessions) == 1
+
+    def test_unload_deleted_file_evicts_honestly(self, tools, tmp_path):
+        """A deleted diff file is evicted, not reported as never-loaded."""
+        path = write_diff(tmp_path, "vanishing.diff", BATCH_DIFF)
+        tools.load_diff(path)
+        (tmp_path / "vanishing.diff").unlink()
+
+        result = tools.unload_diff(path)
+
+        assert result["unloaded"] is True
+        assert result["remaining_sessions"] == 0
+        assert len(tools.sessions) == 0
+
 
 class TestAccessorReloadOnMiss:
     def test_reload_on_divergent_key(self, tools, batch_diff_path, monkeypatch):
@@ -316,3 +345,253 @@ class TestEmptySessionBatch:
         assert result["truncated"] is False
         assert result["empty"] is True
         assert "no changes" in result["reason"]
+
+
+RENAME_DIFF = """\
+diff --git a/legacy_service.py b/modern_service.py
+similarity index 82%
+rename from legacy_service.py
+rename to modern_service.py
+@@ -1,2 +1,3 @@
+ existing line
++added after rename
+"""
+
+# Rename section plus a follow-up section touching only the new path
+RENAME_FOLLOWUP_DIFF = (
+    RENAME_DIFF
+    + """\
+diff --git a/modern_service.py b/modern_service.py
+index 5555555..6666666 100644
+--- a/modern_service.py
++++ b/modern_service.py
+@@ -3,1 +3,2 @@
+ context after rename
++follow-up change
+"""
+)
+
+
+class TestBatchRenameParity:
+    """Batch resolution covers the same file universe as get_file_diff."""
+
+    @pytest.fixture
+    def rename_diff_path(self, tmp_path):
+        return write_diff(tmp_path, "rename.diff", RENAME_DIFF)
+
+    @pytest.fixture
+    def rename_followup_diff_path(self, tmp_path):
+        return write_diff(tmp_path, "rename_followup.diff", RENAME_FOLLOWUP_DIFF)
+
+    def test_batch_resolves_rename_a_side(self, tools, rename_diff_path):
+        result = tools.get_file_diffs(rename_diff_path, ["legacy_service.py"])
+
+        assert result["not_found"] == []
+        assert [f["path"] for f in result["files"]] == ["legacy_service.py"]
+        diff = result["files"][0]["diff"]
+        assert diff.startswith("diff --git a/legacy_service.py b/modern_service.py")
+        assert "@@ -1,2 +1,3 @@" in diff
+
+    def test_batch_matches_single_read_for_same_request(self, tools, rename_diff_path):
+        """A rename a-side returns the same content from both tools."""
+        batched = tools.get_file_diffs(rename_diff_path, ["legacy_service.py"])
+        single = tools.get_file_diff(rename_diff_path, "legacy_service.py")
+
+        assert batched["files"][0]["diff"] == single
+
+    def test_wildcard_coalesces_rename_sides(self, tools, rename_diff_path):
+        """A wildcard matching both rename sides returns the diff once."""
+        result = tools.get_file_diffs(rename_diff_path, ["*.py"])
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        assert [f["path"] for f in result["files"]] == ["legacy_service.py"]
+        assert result["files"][0]["diff"].startswith(
+            "diff --git a/legacy_service.py b/modern_service.py"
+        )
+        assert "@@ -1,2 +1,3 @@" in result["files"][0]["diff"]
+
+    def test_explicit_after_wildcard_returns_complete_entry(
+        self, tools, rename_followup_diff_path
+    ):
+        """A path explicitly requested after a wildcard carries every section."""
+        result = tools.get_file_diffs(
+            rename_followup_diff_path, ["*.py", "modern_service.py"]
+        )
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        assert [f["path"] for f in result["files"]] == [
+            "legacy_service.py",
+            "modern_service.py",
+        ]
+        modern = result["files"][1]["diff"]
+        assert "@@ -1,2 +1,3 @@" in modern
+        assert "follow-up change" in modern
+
+    def test_wildcard_after_explicit_keeps_explicit_complete(
+        self, tools, rename_followup_diff_path
+    ):
+        """A wildcard following an explicit request adds the remaining path once."""
+        result = tools.get_file_diffs(
+            rename_followup_diff_path, ["modern_service.py", "*.py"]
+        )
+
+        assert result["not_found"] == []
+        assert [f["path"] for f in result["files"]] == [
+            "modern_service.py",
+            "legacy_service.py",
+        ]
+        assert "@@ -1,2 +1,3 @@" in result["files"][0]["diff"]
+        assert "follow-up change" in result["files"][0]["diff"]
+        assert "@@ -1,2 +1,3 @@" in result["files"][1]["diff"]
+
+    def test_batch_resolves_both_rename_sides(self, tools, rename_diff_path):
+        result = tools.get_file_diffs(
+            rename_diff_path, ["legacy_service.py", "modern_service.py"]
+        )
+
+        assert result["not_found"] == []
+        paths = [f["path"] for f in result["files"]]
+        assert paths == ["legacy_service.py", "modern_service.py"]
+        for entry in result["files"]:
+            assert entry["diff"] == tools.get_file_diff(rename_diff_path, entry["path"])
+        assert result["truncated"] is False
+        assert result["omitted"] == []
+
+
+# Rename diff whose b-side name gains a second section of its own: the
+# shared rename section S1 indexes under both names while the follow-up
+# section S2 lands only on modern_service.py, so the per-name section
+# lists diverge ([S1] vs [S1, S2])
+RENAME_SECOND_SECTION_DIFF = """\
+diff --git a/legacy_service.py b/modern_service.py
+similarity index 82%
+rename from legacy_service.py
+rename to modern_service.py
+@@ -1,2 +1,3 @@
+ existing line
++added after rename
+diff --git a/modern_service.py b/modern_service.py
+index 2222222..3333333 100644
+--- a/modern_service.py
++++ b/modern_service.py
+@@ -4,2 +5,3 @@
+ context three
++second addition
+ context four
+"""
+
+
+class TestBatchRenameSectionDedupe:
+    """Wildcard dedupe tracks individual sections, not per-name lists."""
+
+    @pytest.fixture
+    def rename_second_diff_path(self, tmp_path):
+        return write_diff(
+            tmp_path, "rename_second_section.diff", RENAME_SECOND_SECTION_DIFF
+        )
+
+    def test_wildcard_dedupes_shared_section_when_lists_diverge(
+        self, tools, rename_second_diff_path
+    ):
+        """A wildcard delivers S1 once (a-side) and S2 once (b-side)."""
+        result = tools.get_file_diffs(rename_second_diff_path, ["*.py"])
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        entries = result["files"]
+        assert [entry["path"] for entry in entries] == [
+            "legacy_service.py",
+            "modern_service.py",
+        ]
+        # S1 rides the a-side entry alone, with no b-side sections attached
+        assert entries[0]["diff"].startswith(
+            "diff --git a/legacy_service.py b/modern_service.py"
+        )
+        assert "second addition" not in entries[0]["diff"]
+        # S2 rides the b-side entry alone, with no repeat of S1 content
+        assert entries[1]["diff"].startswith(
+            "diff --git a/modern_service.py b/modern_service.py"
+        )
+        assert "added after rename" not in entries[1]["diff"]
+        assert "second addition" in entries[1]["diff"]
+        # No duplicated S1 across the whole response
+        joined = entries[0]["diff"] + entries[1]["diff"]
+        assert joined.count("existing line") == 1
+        assert joined.count("added after rename") == 1
+
+    def test_exact_request_of_both_names_keeps_full_sections(
+        self, tools, rename_second_diff_path
+    ):
+        """Explicitly requesting both rename sides bypasses wildcard dedupe."""
+        result = tools.get_file_diffs(
+            rename_second_diff_path, ["legacy_service.py", "modern_service.py"]
+        )
+
+        assert result["not_found"] == []
+        paths = [entry["path"] for entry in result["files"]]
+        assert paths == ["legacy_service.py", "modern_service.py"]
+        for entry in result["files"]:
+            assert entry["diff"] == tools.get_file_diff(
+                rename_second_diff_path, entry["path"]
+            )
+        # The b-side entry carries its whole section list, S1 and S2
+        assert "second addition" in result["files"][1]["diff"]
+        assert result["truncated"] is False
+        assert result["omitted"] == []
+
+
+MULTI_SECTION_DIFF = """\
+diff --git a/app_config.py b/app_config.py
+index 1111111..2222222 100644
+--- a/app_config.py
++++ b/app_config.py
+@@ -1,2 +1,3 @@
+ context one
++first addition
+ context two
+diff --git a/app_config.py b/app_config.py
+index 2222222..3333333 100644
+--- a/app_config.py
++++ b/app_config.py
+@@ -4,2 +5,3 @@
+ context three
++second addition
+ context four
+"""
+
+
+class TestMultiSectionFileCounts:
+    def test_lines_accumulate_across_sections(self, tools, tmp_path):
+        """file_details.lines measures the whole file, like added/removed do."""
+        path = write_diff(tmp_path, "multi_section.diff", MULTI_SECTION_DIFF)
+
+        tools.load_diff(path)
+        chunks = tools.list_chunks(path)["chunks"]
+
+        assert len(chunks) == 1
+        details = {d["path"]: d for d in chunks[0]["file_details"]}
+        assert details["app_config.py"] == {
+            "path": "app_config.py",
+            "lines": 16,
+            "added": 2,
+            "removed": 0,
+        }
+
+    def test_lines_consistent_with_chunk_total(self, tools, tmp_path):
+        """Per-file lines sum to the chunk's counted lines on one parse."""
+        path = write_diff(tmp_path, "multi_section.diff", MULTI_SECTION_DIFF)
+
+        tools.load_diff(path)
+        chunk = tools.list_chunks(path)["chunks"][0]
+        section_lines = [
+            tools.chunker.parser.count_lines(content)
+            for _, content in tools.chunker.parser.parse_diff_file(path)
+        ]
+
+        assert sum(d["lines"] for d in chunk["file_details"]) == chunk["lines"]
+        assert chunk["lines"] == sum(section_lines)

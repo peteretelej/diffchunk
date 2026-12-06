@@ -1,9 +1,9 @@
 """Integration tests using real diff files from test_data."""
 
 import tempfile
+from pathlib import Path
 
 import pytest
-from pathlib import Path
 
 from src.models import estimate_tokens
 from src.tools import DiffChunkTools

@@ -377,7 +377,7 @@ class TestAnnotatedFormat:
             if ln.startswith("__new hunk__"):
                 in_new = True
                 continue
-            if ln.startswith("__old hunk__") or ln.startswith("## File:"):
+            if ln.startswith(("__old hunk__", "## File:")):
                 in_new = False
                 continue
             if in_new and ln.strip():
