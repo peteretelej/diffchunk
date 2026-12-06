@@ -528,7 +528,7 @@ class DiffChunkTools:
         all_files = list(sections.keys())
         resolved: list[str] = []
         not_found: list[str] = []
-        seen: set[str] = set()
+        entry_index: dict[str, int] = {}
         resolved_views: list[list[str]] = []
         delivered: set[int] = set()
         for request in file_paths:
@@ -546,7 +546,14 @@ class DiffChunkTools:
                 not_found.append(request)
                 continue
             for match in matches:
-                if match in seen:
+                if match in entry_index:
+                    if not glob_matched:
+                        # An explicitly requested path always carries its
+                        # complete section list, so a request arriving after
+                        # a wildcard widens its existing entry instead of
+                        # deduping to a partial one; wildcard delivery of a
+                        # shared section stays once
+                        resolved_views[entry_index[match]] = sections[match]
                     continue
                 if glob_matched:
                     # One parser section covers every name of a rename, and
@@ -564,7 +571,7 @@ class DiffChunkTools:
                     delivered.update(id(section) for section in view)
                 else:
                     view = sections[match]
-                seen.add(match)
+                entry_index[match] = len(resolved)
                 resolved.append(match)
                 resolved_views.append(view)
 

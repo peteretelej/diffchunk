@@ -357,6 +357,20 @@ rename to modern_service.py
 +added after rename
 """
 
+# Rename section plus a follow-up section touching only the new path
+RENAME_FOLLOWUP_DIFF = (
+    RENAME_DIFF
+    + """\
+diff --git a/modern_service.py b/modern_service.py
+index 5555555..6666666 100644
+--- a/modern_service.py
++++ b/modern_service.py
+@@ -3,1 +3,2 @@
+ context after rename
++follow-up change
+"""
+)
+
 
 class TestBatchRenameParity:
     """Batch resolution covers the same file universe as get_file_diff."""
@@ -364,6 +378,10 @@ class TestBatchRenameParity:
     @pytest.fixture
     def rename_diff_path(self, tmp_path):
         return write_diff(tmp_path, "rename.diff", RENAME_DIFF)
+
+    @pytest.fixture
+    def rename_followup_diff_path(self, tmp_path):
+        return write_diff(tmp_path, "rename_followup.diff", RENAME_FOLLOWUP_DIFF)
 
     def test_batch_resolves_rename_a_side(self, tools, rename_diff_path):
         result = tools.get_file_diffs(rename_diff_path, ["legacy_service.py"])
@@ -393,6 +411,42 @@ class TestBatchRenameParity:
             "diff --git a/legacy_service.py b/modern_service.py"
         )
         assert "@@ -1,2 +1,3 @@" in result["files"][0]["diff"]
+
+    def test_explicit_after_wildcard_returns_complete_entry(
+        self, tools, rename_followup_diff_path
+    ):
+        """A path explicitly requested after a wildcard carries every section."""
+        result = tools.get_file_diffs(
+            rename_followup_diff_path, ["*.py", "modern_service.py"]
+        )
+
+        assert result["not_found"] == []
+        assert result["omitted"] == []
+        assert result["truncated"] is False
+        assert [f["path"] for f in result["files"]] == [
+            "legacy_service.py",
+            "modern_service.py",
+        ]
+        modern = result["files"][1]["diff"]
+        assert "@@ -1,2 +1,3 @@" in modern
+        assert "follow-up change" in modern
+
+    def test_wildcard_after_explicit_keeps_explicit_complete(
+        self, tools, rename_followup_diff_path
+    ):
+        """A wildcard following an explicit request adds the remaining path once."""
+        result = tools.get_file_diffs(
+            rename_followup_diff_path, ["modern_service.py", "*.py"]
+        )
+
+        assert result["not_found"] == []
+        assert [f["path"] for f in result["files"]] == [
+            "modern_service.py",
+            "legacy_service.py",
+        ]
+        assert "@@ -1,2 +1,3 @@" in result["files"][0]["diff"]
+        assert "follow-up change" in result["files"][0]["diff"]
+        assert "@@ -1,2 +1,3 @@" in result["files"][1]["diff"]
 
     def test_batch_resolves_both_rename_sides(self, tools, rename_diff_path):
         result = tools.get_file_diffs(
