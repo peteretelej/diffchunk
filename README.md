@@ -41,6 +41,30 @@ Add to your MCP client configuration:
 }
 ```
 
+### Faster Startup
+
+`uvx` has a slow cold start, especially on Windows. Install `diffchunk` once so your MCP client runs `diffchunk-mcp` directly instead of going through `uvx`:
+
+```bash
+# Install with uv (adds diffchunk-mcp to PATH)
+uv tool install diffchunk
+
+# Or install with pip
+pip install diffchunk
+```
+
+Then update your MCP client configuration to call `diffchunk-mcp` directly:
+
+```json
+{
+  "mcpServers": {
+    "diffchunk": {
+      "command": "diffchunk-mcp"
+    }
+  }
+}
+```
+
 ## Usage
 
 Your AI assistant can now handle massive changesets that previously caused failures in Cline, Roocode, Cursor, and other tools.
