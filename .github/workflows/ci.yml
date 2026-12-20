@@ -2,123 +2,145 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
   pull_request:
-    branches: [ main ]
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   test:
+    name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    env:
-      # Make uv honor setup-python: the repo .python-version pin would
-      # otherwise silently override the matrix everywhere.
-      UV_PYTHON: ${{ matrix.python-version }}
+    timeout-minutes: 25
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.11"]
-
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        enable-cache: true
-        cache-dependency-glob: "uv.lock"
-
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
-      with:
-        python-version: ${{ matrix.python-version }}
-
-    - name: Install dependencies
-      run: uv sync --dev
-
-    - name: Run tests
-      run: uv run pytest -v --tb=short
-
-    - name: Run type checking
-      run: uv run mypy src
-
-    - name: Run linting
-      run: uv run ruff check .
-
-    - name: Check formatting
-      run: uv run ruff format --check
-
-  test-server-startup:
-    runs-on: ubuntu-latest
-    needs: test
+        include:
+          - os: ubuntu-latest
+            python: '3.10'
+            asset: smokepod_linux_amd64
+            sha256: 73575a94e8edc347b4647a81ca8e507b69ac3a3fb88e45b128a1e7c557d38813
+          - os: windows-latest
+            # Locked pywin32 311 publishes Windows wheels through CPython 3.14.
+            python: '3.14'
+            asset: smokepod_windows_amd64.exe
+            sha256: a879f734c149dde905f9d3ce2c30e98c45176d8088589d9eedc5e367c72e7976
     env:
-      UV_PYTHON: "3.11"
+      UV_PYTHON: ${{ matrix.python }}
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Include the base parent of the pull request merge commit.
+          fetch-depth: 2
+          persist-credentials: false
 
-    - name: Install uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        enable-cache: true
-        cache-dependency-glob: "uv.lock"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: ${{ matrix.python }}
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.14.0'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
 
-    - name: Install dependencies
-      run: uv sync --dev
+      - run: uv sync --locked --dev
 
-    - name: Test MCP server startup
-      run: |
-        timeout 3s uv run python -m src.main || exit_code=$?
-        if [ "${exit_code:-0}" -eq 124 ]; then
-          echo "✓ Server started successfully (timeout expected)"
-          exit 0
-        elif [ "${exit_code:-0}" -eq 0 ]; then
-          echo "✓ Server started and exited cleanly"
-          exit 0
-        else
-          echo "✗ Server failed to start (exit code: ${exit_code:-0})"
-          exit 1
-        fi
+      - name: Run tests with coverage and static checks
+        if: runner.os == 'Linux'
+        run: |
+          uv run --no-sync pytest --tb=short --cov=src --cov-report=xml --cov-report=term
+          uv run --no-sync mypy src
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check
 
-  coverage:
-    runs-on: ubuntu-latest
-    needs: test
-    env:
-      UV_PYTHON: "3.11"
+      - name: Upload coverage
+        if: runner.os == 'Linux'
+        uses: codecov/codecov-action@b9fd7d16f6d7d1b5d2bec1a2887e65ceed900238 # v4
+        with:
+          files: ./coverage.xml
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
 
-    steps:
-    - name: Checkout code
-      uses: actions/checkout@v4
+      - name: Run Windows tests
+        if: runner.os == 'Windows'
+        run: uv run --no-sync pytest --tb=short
 
-    - name: Install uv
-      uses: astral-sh/setup-uv@v6
-      with:
-        enable-cache: true
-        cache-dependency-glob: "uv.lock"
+      - name: Download Smokepod 1.4.0
+        working-directory: ${{ runner.temp }}
+        env:
+          ASSET: ${{ matrix.asset }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          curl -fsSL --retry 2 --max-time 120 -o "$ASSET" \
+            "https://github.com/peteretelej/smokepod/releases/download/v1.4.0/$ASSET"
+          printf '%s  %s\n' "$SHA256" "$ASSET" | sha256sum --check -
+          chmod +x "$ASSET"
 
-    - name: Set up Python
-      uses: actions/setup-python@v5
-      with:
-        python-version: "3.11"
+      - name: Check the installed wheel
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          cli="$RUNNER_TEMP/$ASSET"
+          if [[ -z "$BASE" ]]; then
+            python -I smoke/run.py --smokepod "$cli" --checks smoke
+            exit
+          fi
 
-    - name: Install dependencies
-      run: uv sync --dev
+          git rev-parse --verify "$BASE^{commit}"
+          prior=$(git ls-tree "$BASE" -- smoke)
+          if [[ -z "$prior" ]]; then
+            echo "Initial adoption: running the proposed checks."
+            python -I smoke/run.py --smokepod "$cli" --checks smoke
+            exit
+          fi
 
-    - name: Run coverage
-      run: |
-        uv add --dev pytest-cov
-        uv run pytest --cov=src --cov-report=xml --cov-report=term
+          mkdir "$RUNNER_TEMP/reviewed"
+          git archive "$BASE" smoke | tar -x -C "$RUNNER_TEMP/reviewed"
+          reviewed="$RUNNER_TEMP/reviewed/smoke"
+          args=(--smokepod "$cli" --checks "$reviewed")
+          if git diff --quiet "$BASE" HEAD -- smoke/run.py; then
+            if ! git diff --quiet "$BASE" HEAD -- smoke/suite.json smoke/contract.py smoke/fixtures; then
+              args+=(--checks smoke)
+            fi
+            python -I "$reviewed/run.py" "${args[@]}"
+          else
+            status=0
+            python -I "$reviewed/run.py" "${args[@]}" || status=1
+            python -I smoke/run.py --smokepod "$cli" --checks smoke || status=1
+            exit "$status"
+          fi
 
-    - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v4
-      with:
-        file: ./coverage.xml
-        fail_ci_if_error: false
-      env:
-        CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+      - name: Set up latest lock-compatible Python on main
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        id: latest
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          # Locked rpds-py 0.25.1 uses PyO3 with support through CPython 3.14.
+          python-version: '3.14'
+
+      - name: Run latest Python tests on main
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        env:
+          UV_PYTHON: ${{ steps.latest.outputs.python-path }}
+        run: uv run --locked --dev pytest --tb=short

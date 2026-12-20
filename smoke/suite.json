@@ -1,0 +1,192 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "navigate-and-recover",
+      "input": {
+        "changes.diff": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+two\ndiff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1 @@\n-day\n+sun\n"
+      },
+      "steps": [
+        {
+          "call": "list_chunks",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"}},
+          "expect": {"match":{"/content/0/text":"\"files\"\\s*:\\s*\\[\\s*\"a\\.py\",\\s*\"b\\.md\"\\s*\\]"}},
+          "capture": {
+            "added-lines": {"from":"/content/0/text","match":"\"file_details\"\\s*:\\s*\\[\\s*\\{[^{}]*\"added\"\\s*:\\s*(1)\\s*(?:,[^{}]*)?\\},\\s*\\{[^{}]*\"added\"\\s*:\\s*1\\s*(?:,[^{}]*)?\\}\\s*\\]","group":1},
+            "removed-lines": {"from":"/content/0/text","match":"\"file_details\"\\s*:\\s*\\[\\s*\\{[^{}]*\"removed\"\\s*:\\s*(1)\\s*(?:,[^{}]*)?\\},\\s*\\{[^{}]*\"removed\"\\s*:\\s*1\\s*(?:,[^{}]*)?\\}\\s*\\]","group":1}
+          }
+        },
+        {
+          "call": "find_chunks_for_files",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"pattern":"*.PY"},
+          "expect": {"values":{"/content/0/text":"[1]"}}
+        },
+        {
+          "call": "get_file_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"file_path":"missing.txt"},
+          "expect": {"isError":true,"values":{"/content/0/text":"Error executing tool get_file_diff: No file matching 'missing.txt' found in diff. Available files: a.py, b.md. Use find_chunks_for_files to search by pattern."}}
+        },
+        {
+          "call": "get_file_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"file_path":"a.py"},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+two"}}
+        }
+      ]
+    },
+    {
+      "id": "format-and-filter",
+      "input": {
+        "changes.diff": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1,3 +1,3 @@ title\n lead\n-before\n+after\n tail\ndiff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1 @@\n-day\n+sun\ndiff --git a/test.py b/test.py\n--- a/test.py\n+++ b/test.py\n@@ -1 +1 @@\n-a\n+b\n"
+      },
+      "steps": [
+        {
+          "call": "load_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"include_patterns":"*.py","exclude_patterns":"test*","context_lines":0},
+          "expect": {"match":{"/content/0/text":"\"files_excluded\"\\s*:\\s*2\\s*[,}]"}},
+          "capture": {
+            "included-files": {"from":"/content/0/text","match":"\"files\"\\s*:\\s*(1)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false,"format":"raw"},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -2,1 +2,1 @@ title\n-before\n+after"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false,"format":"annotated"},
+          "expect": {"values":{"/content/0/text":"## File: 'a.py'\n__new hunk__ | title\n   2 +after\n__old hunk__ | title\n    -before"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false,"format":"compact"},
+          "expect": {"values":{"/content/0/text":"## File: 'a.py'\n__new hunk__ | title\n   2 +after"}}
+        },
+        {
+          "call": "load_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"include_patterns":"*.rs"},
+          "expect": {"match":{"/content/0/text":"\"files_excluded\"\\s*:\\s*3\\s*[,}]"}},
+          "capture": {
+            "empty-load": {"from":"/content/0/text","match":"\"empty\"\\s*:\\s*(true)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "list_chunks",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"}},
+          "expect": {"match":{"/content/0/text":"\"chunks\"\\s*:\\s*\\[\\s*\\s*\\]"}},
+          "capture": {
+            "empty-list": {"from":"/content/0/text","match":"\"empty\"\\s*:\\s*(true)\\s*[,}]","group":1},
+            "empty-tokens": {"from":"/content/0/text","match":"\"total_token_count\"\\s*:\\s*(0)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"isError":true,"values":{"/content/0/text":"Error executing tool get_chunk: Chunk 1 not available - the diff is empty or all changes were filtered out (No chunks created - all changes may have been filtered out (3 files excluded by include/exclude patterns))."}}
+        }
+      ]
+    },
+    {
+      "id": "replace-and-unload",
+      "input": {
+        "changes.diff": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+two\n"
+      },
+      "steps": [
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+two"}}
+        },
+        {"write": {"path":"changes.diff","value":"diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-one\n+six\n"}},
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"values":{"/content/0/text":"diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-one\n+six"}}
+        },
+        {
+          "call": "find_chunks_for_files",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"pattern":"a.py"},
+          "expect": {"values":{"/content/0/text":"[]"}}
+        },
+        {
+          "call": "find_chunks_for_files",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"pattern":"b.py"},
+          "expect": {"values":{"/content/0/text":"[1]"}}
+        },
+        {
+          "call": "unload_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"}},
+          "expect": {"match":{"/content/0/text":"\"unloaded\"\\s*:\\s*true\\s*[,}]"}},
+          "capture": {
+            "remaining-after-unload": {"from":"/content/0/text","match":"\"remaining_sessions\"\\s*:\\s*(0)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "unload_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"}},
+          "expect": {"match":{"/content/0/text":"\"unloaded\"\\s*:\\s*false\\s*[,}]"}},
+          "capture": {
+            "remaining-after-retry": {"from":"/content/0/text","match":"\"remaining_sessions\"\\s*:\\s*(0)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"values":{"/content/0/text":"diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-one\n+six"}}
+        }
+      ],
+      "expect": {"files":{"changes.diff":"diff --git a/b.py b/b.py\n--- a/b.py\n+++ b/b.py\n@@ -1 +1 @@\n-one\n+six\n"}}
+    },
+    {
+      "id": "batch-and-budget",
+      "input": {
+        "changes.diff": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+two\ndiff --git a/b.md b/b.md\n--- a/b.md\n+++ b/b.md\n@@ -1 +1 @@\n-day\n+sun\n",
+        "hunks.diff": "diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+first\n@@ -40 +40 @@\n-forty\n+last\n",
+        "large.diff": {"file":"fixtures/oversized-hunk.txt"}
+      },
+      "steps": [
+        {
+          "call": "get_file_diffs",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"file_paths":["b.md","a.py","b.md","unknown"]},
+          "expect": {"match":{"/content/0/text":"\"files\"\\s*:\\s*\\[\\s*\\{[^{}]*\"path\"\\s*:\\s*\"b\\.md\"\\s*(?:,[^{}]*)?\\},\\s*\\{[^{}]*\"path\"\\s*:\\s*\"a\\.py\"\\s*(?:,[^{}]*)?\\}\\s*\\]"}},
+          "capture": {
+            "ordered-diffs": {"from":"/content/0/text","match":"\"files\"\\s*:\\s*\\[\\s*\\{[^{}]*\"diff\"\\s*:\\s*(\\Q\"diff --git a/b.md b/b.md\\n--- a/b.md\\n+++ b/b.md\\n@@ -1 +1 @@\\n-day\\n+sun\"\\E)\\s*(?:,[^{}]*)?\\},\\s*\\{[^{}]*\"diff\"\\s*:\\s*\\Q\"diff --git a/a.py b/a.py\\n--- a/a.py\\n+++ b/a.py\\n@@ -1 +1 @@\\n-one\\n+two\"\\E\\s*(?:,[^{}]*)?\\}\\s*\\]","group":1},
+            "missing-path": {"from":"/content/0/text","match":"\"not_found\"\\s*:\\s*\\[\\s*\"(unknown)\"\\s*\\]","group":1},
+            "no-omissions": {"from":"/content/0/text","match":"\"omitted\"\\s*:\\s*(\\[\\s*\\])","group":1},
+            "untruncated": {"from":"/content/0/text","match":"\"truncated\"\\s*:\\s*(false)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "get_file_diffs",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"file_paths":["b.md","a.py","b.md","unknown"],"max_bytes":150},
+          "expect": {"match":{"/content/0/text":"\"files\"\\s*:\\s*\\[\\s*\\{[^{}]*\"path\"\\s*:\\s*\"b\\.md\"\\s*(?:,[^{}]*)?\\}\\s*\\]"}},
+          "capture": {
+            "whole-diff": {"from":"/content/0/text","match":"\"files\"\\s*:\\s*\\[\\s*\\{[^{}]*\"diff\"\\s*:\\s*(\\Q\"diff --git a/b.md b/b.md\\n--- a/b.md\\n+++ b/b.md\\n@@ -1 +1 @@\\n-day\\n+sun\"\\E)\\s*(?:,[^{}]*)?\\}\\s*\\]","group":1},
+            "omitted-path": {"from":"/content/0/text","match":"\"omitted\"\\s*:\\s*\\[\\s*\"(a\\.py)\"\\s*\\]","group":1},
+            "truncated": {"from":"/content/0/text","match":"\"truncated\"\\s*:\\s*(true)\\s*[,}]","group":1}
+          }
+        },
+        {
+          "call": "load_diff",
+          "arguments": {"absolute_file_path":{"path":"hunks.diff"},"max_chunk_bytes":73},
+          "expect": {"match":{"/content/0/text":"\"chunks\"\\s*:\\s*2\\s*[,}]"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"hunks.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-one\n+first"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"hunks.diff"},"chunk_number":2,"include_context":false},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -40 +40 @@\n-forty\n+last"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"large.diff"},"chunk_number":1,"include_context":false},
+          "expect": {"match":{"/content/0/text":"(?s)^diff --git a/rows b/rows\\n[^!]*\\+180 [^!]*\\n\\n\\[TRUNCATED\\][^\\n]*\\(limit 19000\\)[^\\n]*max_chunk_bytes\\.\\]$"}}
+        }
+      ]
+    }
+  ]
+}

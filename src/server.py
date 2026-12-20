@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from collections.abc import Callable
+from importlib.metadata import version
 from typing import Annotated, Any, TypeVar, cast
 
 from mcp.server import MCPServer
@@ -22,7 +23,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("diffchunk")
 
-mcp = MCPServer("diffchunk")
+mcp = MCPServer("diffchunk", version=version("diffchunk"))
 tools = DiffChunkTools()
 
 F = TypeVar("F", bound=Callable[..., str])

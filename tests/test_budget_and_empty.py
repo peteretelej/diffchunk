@@ -44,6 +44,26 @@ def budget_env(monkeypatch):
     return monkeypatch
 
 
+@pytest.mark.parametrize("output_format", ["annotated", "compact"])
+@pytest.mark.xfail(
+    strict=True,
+    reason="Formatted continuations currently drop added lines in a split hunk",
+    raises=pytest.RaisesExc(AssertionError, match="missing additions"),
+)
+def test_split_hunk_preserves_additions(tools, budget_env, tmp_path, output_format):
+    additions = [f"+added-{number:02}" for number in range(12)]
+    body = "@@ -0,0 +1,12 @@\n" + "\n".join(additions) + "\n"
+    path = write_diff(tmp_path, "split.diff", body)
+    count = tools.load_diff(path, max_chunk_lines=8)["chunks"]
+    assert count > 1
+    rendered = "\n".join(
+        tools.get_chunk(path, number, include_context=False, format=output_format)
+        for number in range(1, count + 1)
+    )
+    missing = [line for line in additions if line not in rendered]
+    assert not missing, f"missing additions: {missing}"
+
+
 class TestByteBudget:
     def test_chunks_respect_byte_budget(self, tools, budget_env, tmp_path):
         """Chunks never exceed the byte budget; splits stay at hunk boundaries."""

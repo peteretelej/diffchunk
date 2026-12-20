@@ -50,6 +50,18 @@ uv run pytest tests/test_mcp_components.py -v
 uv run python -m src.main
 ```
 
+### Installed-wheel checks
+
+From the repository root, use [Smokepod 1.4.0](https://github.com/peteretelej/smokepod/releases/tag/v1.4.0) for your platform. Pass the executable path, including the `.exe` suffix on Windows.
+
+```sh
+uv run --locked --python 3.10 python -I smoke/run.py --smokepod /path/to/smokepod
+```
+
+The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it.
+
+On pull requests, CI runs the reviewed checks from the base revision against the candidate wheel. When the checks change, CI also runs the proposed checks. During initial adoption only the proposed checks exist.
+
 ### MCP Integration Testing
 
 ```json
