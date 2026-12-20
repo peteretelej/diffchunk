@@ -98,6 +98,7 @@ jobs:
 
       - name: Check the installed wheel
         env:
+          TMPDIR: ${{ runner.temp }}
           BASE: ${{ github.event.pull_request.base.sha }}
           ASSET: ${{ matrix.asset }}
         run: |
