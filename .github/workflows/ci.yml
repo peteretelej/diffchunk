@@ -116,7 +116,7 @@ jobs:
           fi
 
           mkdir "$RUNNER_TEMP/reviewed"
-          git archive "$BASE" smoke | tar -x -C "$RUNNER_TEMP/reviewed"
+          git archive "$BASE" smoke | (cd "$RUNNER_TEMP/reviewed" && tar -x)
           reviewed="$RUNNER_TEMP/reviewed/smoke"
           args=(--smokepod "$cli" --checks "$reviewed")
           if git diff --quiet "$BASE" HEAD -- smoke/run.py; then
