@@ -203,6 +203,81 @@ def test_react_deletion_oracle():
 
 
 @pytest.mark.parametrize(
+    "header,body",
+    [
+        ("--- /dev/null\n+++ b/x\n", "@@ -0,0 +5 @@\n+x\n"),
+        ("--- a/x\n+++ /dev/null\n", "@@ -5 +0,0 @@\n-x\n"),
+        (
+            "--- /dev/null\n+++ b/x\n",
+            "@@ -0,0 +1 @@\n+x\n@@ -0,0 +3 @@\n+y\n",
+        ),
+        (
+            "--- a/x\n+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n-x\n@@ -3 +0,0 @@\n-y\n",
+        ),
+    ],
+)
+@pytest.mark.parametrize("git_section", [False, True], ids=["plain", "git"])
+def test_absent_side_rejects_surviving_coordinate_gaps(header, body, git_section):
+    if git_section:
+        mode = "new file" if header.startswith("--- /dev/null") else "deleted file"
+        header = f"diff --git a/x b/x\n{mode} mode 100644\n" + header
+    with pytest.raises(ValueError):
+        extract(header + body)
+
+
+def test_absent_side_accepts_contiguous_hunks():
+    facts = extract(
+        "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n"
+        "@@ -0,0 +1 @@\n+x\n@@ -0,0 +2 @@\n+y\n"
+        "diff --git a/y b/y\ndeleted file mode 100644\n--- a/y\n+++ /dev/null\n"
+        "@@ -1 +0,0 @@\n-x\n@@ -2 +0,0 @@\n-y\n"
+    )
+    assert facts.sections[0].edits == [
+        block(new_start=1, new_end=1),
+        block(new_start=2, new_end=2),
+    ]
+    assert facts.sections[1].edits == [block(1, 1), block(2, 2)]
+
+
+@pytest.mark.parametrize(
+    "truncated",
+    [
+        "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n",
+        "diff --git a/x b/x\ndeleted file mode 100644\n--- a/x\n+++ /dev/null\n",
+        "diff --git a/x b/y\nrename from x\nrename to y\n--- a/x\n+++ b/y\n",
+        "diff --git a/x b/y\ncopy from x\ncopy to y\n--- a/x\n+++ b/y\n",
+        "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n",
+        "diff --git a/x b/y\nsimilarity index 80%\nrename from x\nrename to y\n",
+        "diff --git a/x b/y\nsimilarity index 0%\ncopy from x\ncopy to y\n",
+        "diff --git a/x b/x\ndissimilarity index 80%\nold mode 100644\nnew mode 100755\n",
+        (
+            "diff --git a/x b/y\nsimilarity index 80%\nrename from x\nrename to y\n"
+            "--- a/x\n+++ b/y\n@@ -1 +1 @@\n context\n"
+        ),
+    ],
+)
+@pytest.mark.parametrize("suffix", ["", patch("next")], ids=["eof", "next-section"])
+def test_truncated_section_is_rejected(truncated, suffix):
+    with pytest.raises(ValueError):
+        extract(truncated + suffix)
+
+
+def test_nonidentical_binary_and_text_copies():
+    facts = extract(
+        "diff --git a/x b/y\nsimilarity index 80%\nrename from x\nrename to y\n"
+        "Binary files a/x and b/y differ\n"
+        "diff --git a/x b/z\nsimilarity index 80%\ncopy from x\ncopy to z\n"
+        "--- a/x\n+++ b/z\n@@ -5 +7 @@\n-old\n+new\n"
+    )
+    binary, text = facts.sections
+    assert binary.kind == "rename" and binary.reason == "binary"
+    assert binary.edits is None and binary.coordinate_status == "unavailable"
+    assert text.kind == "copy" and text.edits == [block(5, 5, 7, 7)]
+    assert facts.omissions == 0
+
+
+@pytest.mark.parametrize(
     "encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32", "latin-1"]
 )
 def test_encodings_physical_lines(encoding):

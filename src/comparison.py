@@ -213,7 +213,7 @@ def _hunk(
 
 _MODE = re.compile(r"(old mode|new mode|new file mode|deleted file mode) ([0-7]{6})")
 _INDEX = re.compile(r"index [^ .]+\.\.[^ .]+(?: ([0-7]{6}))?")
-_SIMILARITY = re.compile(r"(?:dis)?similarity index (?:[0-9]{1,2}|100)%")
+_SIMILARITY = re.compile(r"(similarity|dissimilarity) index ([0-9]{1,2}|100)%")
 
 
 def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]:
@@ -230,13 +230,14 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
     extended: dict[str, str] = {}
     index_mode: str | None = None
     seen_index = False
-    similarity = False
+    similarity: int | None = None
     markers: tuple[str | None, str | None] | None = None
     binary_paths: set[tuple[str | None, str | None]] = set()
     binary = False
     edits: list[EditBlock] = []
     last_ends: tuple[int, int] | None = None
     nonempty_old = nonempty_new = False
+    absent_side_gap = False
 
     while i < len(lines):
         line = lines[i]
@@ -261,6 +262,10 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
                 starts[0] < last_ends[0] or starts[1] < last_ends[1]
             ):
                 raise ValueError("Overlapping or out-of-order hunks")
+            previous_ends = last_ends or (1, 1)
+            absent_side_gap |= (
+                markers[0] is None and starts[1] != previous_ends[1]
+            ) or (markers[1] is None and starts[0] != previous_ends[0])
             nonempty_old |= starts[0] != 1 or ends[0] != 1
             nonempty_new |= starts[1] != 1 or ends[1] != 1
             last_ends = ends
@@ -270,6 +275,7 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
             raise ValueError("Unexpected patch section content")
         mode = _MODE.fullmatch(line)
         index = _INDEX.fullmatch(line)
+        similarity_match = _SIMILARITY.fullmatch(line)
         if mode:
             if mode[1] in modes:
                 raise ValueError("Repeated Git mode")
@@ -279,10 +285,12 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
                 raise ValueError("Repeated Git index metadata")
             seen_index = True
             index_mode = index[1]
-        elif _SIMILARITY.fullmatch(line):
-            if similarity:
+        elif similarity_match:
+            if similarity is not None:
                 raise ValueError("Repeated Git similarity metadata")
-            similarity = True
+            similarity = int(similarity_match[2])
+            if similarity_match[1] == "dissimilarity":
+                similarity = 100 - similarity
         elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
             operation, direction, path = line.split(" ", 2)
             name = f"{operation} {direction}"
@@ -388,6 +396,13 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
         kind, reason = "unsupported", "unsupported_gitlink"
     elif binary:
         reason = "binary"
+    else:
+        if absent_side_gap:
+            raise ValueError("Hunk coordinates have a gap in an addition or deletion")
+        if markers is not None and last_ends is None:
+            raise ValueError("Text section has file markers but no hunks")
+        if similarity is not None and similarity < 100 and not edits:
+            raise ValueError("Git similarity metadata indicates missing edits")
     return i, SectionFacts(
         ordinal,
         kind,
