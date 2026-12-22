@@ -29,7 +29,18 @@ def _run_cli(*args):
 
 @pytest.mark.parametrize(
     "operation",
-    [None, "info", "summary", "list", "chunk", "find", "file", "files", "lookup"],
+    [
+        None,
+        "info",
+        "summary",
+        "list",
+        "chunk",
+        "find",
+        "file",
+        "files",
+        "lookup",
+        "index",
+    ],
 )
 def test_one_shot_help(operation):
     args = ["cli", operation, "--help"] if operation else ["cli"]
@@ -59,9 +70,11 @@ def test_one_shot_info_and_module_boundary():
                 "file",
                 "files",
                 "lookup",
+                "index",
             ],
-            "readable_formats": [],
-            "writable_formats": [],
+            "response_version": 1,
+            "readable_formats": [1],
+            "writable_formats": [1],
             "parser_compatibility": 1,
         },
     }
@@ -89,6 +102,9 @@ def test_one_shot_info_and_module_boundary():
         ["cli", "chunk", "--patch", "unused"],
         ["cli", "files", "--patch", "unused"],
         ["cli", "info", "--patch", "unused"],
+        ["cli", "index", "--patch", "unused"],
+        ["cli", "lookup", "--inventory"],
+        ["cli", "lookup", "--patch", "unused", "--file", "unused", "--inventory"],
         ["cli", "list", "--patch", "unused", "--number", "1"],
         ["cli", "list", "--patch", "unused", "--skip-trivial", "--no-skip-trivial"],
         ["cli", "chunk", "--number", "abc", "--patch", "unused"],

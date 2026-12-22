@@ -3,8 +3,11 @@
 import base64
 import hashlib
 import json
+import os
+import stat
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +36,16 @@ def strict_json(data: str | bytes) -> Any:
             result[key] = value
         return result
 
-    value = json.loads(data, object_pairs_hook=object_pairs)
+    def parse_float(spelling: str) -> float:
+        value = float(spelling)
+        try:
+            if Decimal(spelling) == Decimal(str(value)):
+                return value
+        except InvalidOperation:
+            pass
+        raise ValueError("JSON number cannot be represented without loss")
+
+    value = json.loads(data, object_pairs_hook=object_pairs, parse_float=parse_float)
     # Reject non-finite numbers and strings that cannot encode as UTF-8.
     canonical_json(value)
     return value
@@ -90,10 +102,18 @@ class Comparison:
 
 
 def read_comparison(path: str, encoding: str, provenance: Provenance) -> Comparison:
+    return Comparison(extract_comparison(read_local_bytes(path), encoding), provenance)
+
+
+def read_local_bytes(path: str) -> bytes:
     if not path.strip():
-        raise ValueError("Patch path must be non-empty")
-    data = Path(path).expanduser().read_bytes()
-    return Comparison(extract_comparison(data, encoding), provenance)
+        raise ValueError("File path must be non-empty")
+    # Nonblocking open allows rejecting a named pipe without waiting for a writer.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(Path(path).expanduser(), flags), "rb") as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise ValueError("Expected a regular local file")
+        return file.read()
 
 
 @dataclass(frozen=True)

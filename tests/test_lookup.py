@@ -215,6 +215,8 @@ def test_identity_and_effective_settings(aliases, tmp_path, run):
         '{"x":{"a":1,"a":2}}',
         '{"x":NaN}',
         '{"x":1e999}',
+        '{"x":1e-999}',
+        '{"x":0.1234567890123456789}',
         '{"x":"\\ud800"}',
     ):
         run(

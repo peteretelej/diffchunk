@@ -8,7 +8,14 @@ from importlib.metadata import version
 from typing import Any
 
 from .comparison import PARSER_COMPATIBILITY
-from .lookup import lookup, normalize_selection, parse_provenance, read_comparison
+from .index import FORMAT_VERSION, inspect_saved, publish, read_saved
+from .lookup import (
+    Comparison,
+    lookup,
+    normalize_selection,
+    parse_provenance,
+    read_comparison,
+)
 from .models import FormatMode
 from .tools import DiffChunkTools, resolve_load_options
 
@@ -22,17 +29,21 @@ _OPERATIONS = {
     "file": "Retrieve the complete diff for one matching file",
     "files": "Retrieve complete diffs for matching files within a byte budget",
     "lookup": "Query exact source coordinates and original patch inventory",
+    "index": "Prepare a new metadata-only comparison file",
 }
 
 
 def _add_preparation_options(command: argparse.ArgumentParser) -> None:
-    command.add_argument(
-        "--encoding", default="auto", help="Patch encoding (default auto)"
-    )
+    command.add_argument("--encoding", help="Patch encoding (default auto)")
     command.add_argument("--repository", help="Caller-supplied repository identity")
     command.add_argument("--old-revision", help="Caller-supplied old revision")
     command.add_argument("--new-revision", help="Caller-supplied new revision")
     command.add_argument("--comparison-settings", help="Caller-supplied JSON object")
+
+
+def _add_verification_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--expect-id", help="Require the specified snapshot ID")
+    command.add_argument("--verify-patch", help="Verify the digest of this local patch")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -76,7 +87,7 @@ def _parser() -> argparse.ArgumentParser:
             operation,
             help=description,
             description=description,
-            parents=[] if operation in {"info", "lookup"} else [live],
+            parents=[] if operation in {"info", "lookup", "index"} else [live],
             allow_abbrev=False,
         )
         command.add_argument(
@@ -110,9 +121,19 @@ def _parser() -> argparse.ArgumentParser:
         default=20000,
         help="Files payload byte limit (default 20000)",
     )
+    info = commands["info"]
+    info.add_argument("--file", help="Inspect a saved comparison file")
+    _add_verification_options(info)
+    index = commands["index"]
+    index.add_argument("--patch", required=True, help="Local patch file path")
+    index.add_argument("--out", required=True, help="New comparison file path")
+    _add_preparation_options(index)
     lookup_command = commands["lookup"]
-    lookup_command.add_argument("--patch", required=True, help="Local patch file path")
+    source = lookup_command.add_mutually_exclusive_group(required=True)
+    source.add_argument("--patch", help="Local patch file path")
+    source.add_argument("--file", help="Saved comparison file path")
     _add_preparation_options(lookup_command)
+    _add_verification_options(lookup_command)
     lookup_command.add_argument(
         "--inventory", action="store_true", help="List original sections"
     )
@@ -179,8 +200,9 @@ def _info() -> dict[str, Any]:
     return {
         "package_version": version("diffchunk"),
         "operations": list(_OPERATIONS),
-        "readable_formats": [],
-        "writable_formats": [],
+        "response_version": RESPONSE_VERSION,
+        "readable_formats": [FORMAT_VERSION],
+        "writable_formats": [FORMAT_VERSION],
         "parser_compatibility": PARSER_COMPATIBILITY,
     }
 
@@ -202,12 +224,42 @@ def _encode_response(operation: str, result: Any, text: bool) -> bytes:
     return output.encode("utf-8") + b"\n"
 
 
-def _lookup_response(args: argparse.Namespace) -> bytes:
-    selection = normalize_selection(args.inventory, args.path, args.section_id)
+def _prepare(args: argparse.Namespace) -> Comparison:
     provenance = parse_provenance(
         args.repository, args.old_revision, args.new_revision, args.comparison_settings
     )
-    comparison = read_comparison(args.patch, args.encoding, provenance)
+    return read_comparison(
+        args.patch, args.encoding if args.encoding is not None else "auto", provenance
+    )
+
+
+def _saved(args: argparse.Namespace) -> Comparison:
+    return read_saved(args.file, args.expect_id, args.verify_patch)
+
+
+def _reject_verification(args: argparse.Namespace) -> None:
+    if args.expect_id is not None or args.verify_patch is not None:
+        raise ValueError("--expect-id and --verify-patch require --file")
+
+
+def _lookup_response(args: argparse.Namespace) -> bytes:
+    selection = normalize_selection(args.inventory, args.path, args.section_id)
+    if args.file is None:
+        _reject_verification(args)
+        comparison = _prepare(args)
+    else:
+        if any(
+            getattr(args, field) is not None
+            for field in (
+                "encoding",
+                "repository",
+                "old_revision",
+                "new_revision",
+                "comparison_settings",
+            )
+        ):
+            raise ValueError("Preparation options require --patch")
+        comparison = _saved(args)
     return lookup(
         comparison,
         selection,
@@ -218,6 +270,8 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
         encode_response=lambda result: _encode_response(
             args.operation, result, args.text
         ),
+        patch_verified=args.file is None or args.verify_patch is not None,
+        expected_id=args.expect_id,
     )
 
 
@@ -232,7 +286,16 @@ def main(argv: list[str]) -> int:
         if args.operation == "lookup":
             output = _lookup_response(args)
         else:
-            result = _info() if args.operation == "info" else _live_result(args)
+            if args.operation == "info":
+                if args.file is None:
+                    _reject_verification(args)
+                    result = _info()
+                else:
+                    result = inspect_saved(_saved(args), args.verify_patch is not None)
+            elif args.operation == "index":
+                result = publish(_prepare(args), args.out)
+            else:
+                result = _live_result(args)
             output = _encode_response(args.operation, result, args.text)
         sys.stdout.buffer.write(output)
     except Exception as e:  # noqa: BLE001 - report operation failures at the CLI boundary

@@ -103,7 +103,7 @@ Successful commands write one compact UTF-8 JSON object followed by a newline to
 
 The result carries the corresponding tool's native structured value or diff string. Add `--text` after the operation to display a readable result (plain diff for strings, indented JSON for structured responses). Exit status `0` means success or help, `2` means invalid command usage and `1` means an operation failed. Errors report a diagnostic on stderr. An empty or fully filtered patch can produce a successful empty result; requesting an individual chunk or file from that view produces an error.
 
-`cli info` returns the installed `package_version`, supported `operations`, `readable_formats`, `writable_formats`, and `parser_compatibility`. Empty format lists indicate that saved comparisons are unavailable. The parser compatibility version identifies support for comparison lookup and is null when that capability is unavailable. Check the reported capabilities before selecting a command.
+`cli info` returns the installed `package_version`, `response_version`, supported `operations`, `readable_formats`, `writable_formats`, and `parser_compatibility`. The current saved comparison format is version 1. Empty format lists indicate that saved comparisons are unavailable. The parser compatibility version identifies support for comparison lookup and is null when that capability is unavailable. Check the reported capabilities before selecting a command.
 
 ### Exact comparison lookup
 
@@ -137,6 +137,28 @@ For each edit, use the old path and old revision for its old range, and the new 
 `--max-bytes N` is a positive limit on the complete emitted UTF-8 response, including the envelope, final newline and continuation token (default 20000). It also applies to indented JSON with `--text`. If `delivery_complete` is false, pass the returned `continuation` to a new invocation with the same patch bytes, provenance, effective extraction settings, normalized selectors, budget and output mode. A detail section can span pages at whole edit blocks. Join its fragments by `id` and `edit_offset`. The last page sets `delivery_complete` to true and `continuation` to null, even if source scope is incomplete. The token is versioned and checked for corruption and query changes. It is intended for local continuation and is unauthenticated.
 
 Invalid selectors, uncertain encoding, malformed comparison sections, invalid continuation or a budget too small for the next complete unit produce an operation error on stderr. Increase the budget and restart the lookup if a page cannot fit. The comparison reader is stricter than the live navigation parser to avoid guessing source coordinates.
+
+### Saved comparisons
+
+Prepare a caller-owned metadata file once, then reopen it from independent commands or processes. The original patch can be moved or removed after preparation.
+
+```bash
+diffchunk-mcp cli index --patch changes.diff --out comparison.json --repository example/project --old-revision BASE --new-revision HEAD
+diffchunk-mcp cli info --file comparison.json
+diffchunk-mcp cli lookup --file comparison.json --inventory
+diffchunk-mcp cli lookup --file comparison.json --path old.py --path new.py --section-id 3
+diffchunk-mcp cli lookup --file comparison.json --path new.py --expect-id SNAPSHOT_ID --verify-patch changes.diff
+```
+
+The `index` command accepts the same provenance and encoding options as direct patch lookup. It reads the original bytes once, extracts and validates facts, and publishes a complete new file. Relative and absolute input and output paths are supported. The receipt contains `format`, `format_version`, `parser_compatibility`, `snapshot_id`, `patch_sha256` and `counts` (`sections`, `edit_blocks`, `omissions`). Keep the receipt's snapshot ID with the calling workflow. The binary or unsupported outcome of a section is preserved, including its reason. Only unsupported sections count as omissions.
+
+`--out` must name a new file in an existing directory on a filesystem supporting atomic hard-link creation. If it already exists (including a symbolic link), preparation fails without replacing it. The command stages content in the destination directory, closes it and publishes atomically. Ordinary pre-publication failures leave no destination. A crash may leave a `.diffchunk-` staging file. If publication succeeds but the process exits before delivering the receipt, inspect the destination with `info --file` and reconcile its identity before retrying. A new preparation always needs a new destination, even when only the patch bytes, provenance or effective encoding have changed.
+
+`info --file` reports the receipt fields, effective `settings`, `provenance`, `scope`, `omissions_by_reason` and `patch_verified`, without returning individual sections or edit blocks. `lookup --file` supports the same selectors, projections, budgets, text output and continuation as direct lookup. Both accept optional `--expect-id` and `--verify-patch`. The expected ID constrains the comparison's bytes, settings, provenance and facts. Byte verification reads and hashes the actual supplied patch on every request, including resumed requests, without extracting its contents. Without it, results describe the historical bytes from preparation and report `patch_verified: false`. Keep verification and expected-ID constraints consistent when continuing a saved query. Direct lookup and bare `info` do not accept these constraints. Saved queries do not accept provenance or encoding overrides.
+
+Finite decimal settings must round-trip to the JSON numbers supported by the implementation. A value that would lose significant digits or underflow is rejected. Use a string for provenance values requiring arbitrary decimal precision.
+
+The saved file contains only metadata, caller-supplied provenance and source facts. It excludes patch bodies, source text and live session state, but its names and provenance may still be sensitive. Store it in a private directory and control access to that directory, especially on systems with inherited file permissions. The private file format is versioned independently of the public JSON response and the package. Integrity checks detect accidental corruption and incompatible or inconsistent files are rejected. The checksum and snapshot ID provide no authentication. An older reader may lack the command or reject a newer format or parser version. Check `cli info` before use and keep the original patch if you need to prepare a fresh comparison using a compatible build. Diffchunk never silently rebuilds a saved comparison. The caller owns file retention, relocation and removal, including across upgrades or uninstallation.
 
 ## Usage
 
