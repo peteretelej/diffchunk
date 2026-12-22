@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -64,10 +65,15 @@ rename to new.py
 
 
 def check_cli(launcher, directory):
+    env = os.environ.copy()
+    env.pop("DIFFCHUNK_MAX_CHUNK_BYTES", None)
+    env.pop("DIFFCHUNK_MAX_OUTPUT_BYTES", None)
+
     def invoke(operation, *args, status=0):
         run = subprocess.run(
             [launcher, "cli", operation, *args],
             cwd=directory,
+            env=env,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=5,
