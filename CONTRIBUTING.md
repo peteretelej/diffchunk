@@ -60,7 +60,7 @@ From the repository root, use [Smokepod 1.4.0](https://github.com/peteretelej/sm
 uv run --locked --python 3.11 python -I smoke/run.py --smokepod /path/to/smokepod
 ```
 
-The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it.
+The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it. It also prints the installed launcher path, checks the CLI capabilities and live navigation, and exercises a saved rename comparison in independent processes after the writer exits and the original patch is removed. It rejects changed patch bytes and a wrong snapshot ID.
 
 On pull requests, CI runs the reviewed checks from the base revision against the candidate wheel. When the checks change, CI also runs the proposed checks. During initial adoption only the proposed checks exist.
 
@@ -93,6 +93,21 @@ git push origin main v0.1.1
 ```
 
 GitHub Actions automatically builds and publishes to PyPI.
+
+### Verify the published wheel
+
+After a release, verify the actual artifact before recording that an installation supports reusable comparisons. A successful local wheel check or matching package version alone does not establish which published artifact was installed.
+
+1. From the [PyPI release JSON API](https://docs.pypi.org/api/json/), obtain the `urls` entry for the exact released wheel file (endpoint `https://pypi.org/pypi/diffchunk/<version>/json`). Record its `filename`, download URL and `digests.sha256`. Download that exact file in a private temporary directory, and compare its SHA-256 to the recorded digest before installing (for example `sha256sum WHEEL` on Linux, `shasum -a 256 WHEEL` on macOS or `Get-FileHash -Algorithm SHA256 -LiteralPath WHEEL` on Windows). Reject any mismatch.
+2. Create a fresh isolated environment with the intended interpreter and install the verified local wheel file by absolute path in that environment, using `uv venv --python 3.11 /absolute/path/venv` and `uv pip install --python /absolute/path/venv/bin/python /absolute/path/WHEEL` (on Windows, the interpreter is `venv\Scripts\python.exe`). Record the platform, interpreter version and path, installed distribution version, wheel filename and SHA-256, and full launcher path (`venv/bin/diffchunk-mcp` or `venv\Scripts\diffchunk-mcp.exe`).
+3. From outside the checkout, invoke that launcher for `cli info` with stdin closed, captured output and a bounded wait. Record the discovery response and require package version matching the tested release, response version 1, the required operations, readable and writable format 1 and parser compatibility 1. A fallback to server startup, timeout, malformed response, missing command or incompatible version fails verification.
+4. Replay the installed consumer and server companion from the intended source revision using that environment's interpreter. The companion creates its own isolated working directories, closes stdin for CLI calls and limits waits. For example, using absolute paths from a directory outside the checkout:
+
+   ```sh
+   /absolute/path/venv/bin/python -I /absolute/path/diffchunk/smoke/contract.py /absolute/path/venv/bin/diffchunk-mcp
+   ```
+
+   On Windows use the two corresponding `Scripts` executables. Impose an outer timeout of 90 seconds, as the local runner does. The same fixture checks a rename with replacement and deletion, the receipt and digest verification, relocation after writer exit with the patch gone, concurrent fresh readers, and a wrong identity. Require successful exit and record the outcome along with the discovered capabilities. Only the checks against this verified installed wheel establish its observed compatibility.
 
 ### Checklist
 

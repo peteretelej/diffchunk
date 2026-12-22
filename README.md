@@ -160,6 +160,36 @@ Finite decimal settings must round-trip to the JSON numbers supported by the imp
 
 The saved file contains only metadata, caller-supplied provenance and source facts. It excludes patch bodies, source text and live session state, but its names and provenance may still be sensitive. Store it in a private directory and control access to that directory, especially on systems with inherited file permissions. The private file format is versioned independently of the public JSON response and the package. Integrity checks detect accidental corruption and incompatible or inconsistent files are rejected. The checksum and snapshot ID provide no authentication. An older reader may lack the command or reject a newer format or parser version. Check `cli info` before use and keep the original patch if you need to prepare a fresh comparison using a compatible build. Diffchunk never silently rebuilds a saved comparison. The caller owns file retention, relocation and removal, including across upgrades or uninstallation.
 
+#### Example consumer flow
+
+1. On each installation, run `diffchunk-mcp cli --help`, `diffchunk-mcp cli info` and `diffchunk-mcp cli lookup --help`. Require successful JSON discovery with response version 1, parser compatibility 1, `info`, `index` and `lookup` in `operations`, and support for writing or reading format 1 as appropriate. Use an absolute path to the installed executable when running from multiple processes. Close stdin, capture stdout and stderr, and impose a timeout on each invocation. Treat unexpected statuses, responses and timeouts as failures. If discovery fails, a known working live MCP or CLI workflow can still navigate the original patch independently.
+2. Prepare a pinned Git comparison. For example, in a shell with `main` and `HEAD` resolving to the intended commits, capture concrete revisions and generate the patch using Git. Keep the comparison directory private. The following commands use a POSIX-style shell.
+
+   ```sh
+   old=$(git merge-base main HEAD)
+   new=$(git rev-parse HEAD)
+   git diff --no-ext-diff --no-textconv --find-renames "$old" "$new" > changes.diff
+   diffchunk-mcp cli index --patch changes.diff --out comparison.json \
+     --repository example/project --old-revision "$old" --new-revision "$new"
+   ```
+
+   Retain the JSON receipt, including `result.snapshot_id` (represented by `SNAPSHOT_ID` below). Use null provenance by leaving the corresponding flags out when revisions or repository identity are unknown. The patch digest and receipt do not verify the supplied Git revisions.
+3. Before leaving the preparer's context, optionally verify the saved comparison against the actual patch bytes. Move the metadata to any caller-selected location after the writer exits; the readers need only that file and the retained receipt. In this example `/absolute/path/` denotes an existing local directory and `SNAPSHOT_ID` should be replaced with the receipt's value.
+
+   ```sh
+   diffchunk-mcp cli info --file comparison.json --expect-id SNAPSHOT_ID --verify-patch changes.diff
+   mv comparison.json /absolute/path/comparison.json
+   diffchunk-mcp cli info --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID
+   diffchunk-mcp cli lookup --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID --inventory
+   diffchunk-mcp cli lookup --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID \
+     --path old.py --path new.py --section-id 3 --max-bytes 20000
+   ```
+
+   Inspect `result.patch_verified` on every response. It is false on the historical saved reads above that omit `--verify-patch`. Inventory names and IDs identify candidate detail selections. Missing selectors did not match a section; omissions identify inventory sections whose extraction is unsupported. Use `scope.complete` for extraction coverage and `delivery_complete` for pagination. When delivery is incomplete, repeat the exact lookup with `--continuation TOKEN` (the returned value) until delivery is complete. Retain the same identity, selectors, verification, mode and byte budget, and bound each invocation's wait. `--text` is available for interactive display; JSON is the machine-readable default.
+4. For a rename with `old_path: "old.py"`, `new_path: "new.py"` and a replacement at old and new line 11, retrieve the old source from `git show "$old:old.py"` and the new source from `git show "$new:new.py"`. Use each inclusive range with its own file and revision. For a pure deletion, the edit's new range is null. Unknown revision provenance requires separately establishing the right source. To view the actual patch text, use `diffchunk-mcp cli file --patch changes.diff --path new.py` or locate an annotated chunk using `cli list` and `cli chunk`. Keep the original patch if text or byte verification will be needed later.
+
+The metadata file saves fresh readers from re-reading and extracting the patch, but each invocation still starts a process and validates the metadata. Smaller coordinate responses can reduce the bytes a client needs to consume; process launches, page counts and elapsed time depend on the patch and query. Remove the files when the calling workflow no longer needs them.
+
 ## Usage
 
 Your AI assistant can now handle massive changesets that previously caused failures in Cline, Roocode, Cursor, and other tools.
