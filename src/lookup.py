@@ -322,6 +322,15 @@ def lookup(
             if high == len(units):
                 return candidate
             high = min(len(units), start + 2 * (high - start))
+        # Finishing saves at most the ASCII cursor length. Each further unit
+        # adds at least one JSON byte, even when section_final becomes true.
+        remaining = len(units) - high
+        if remaining and len(candidate) + remaining <= max_bytes + len(
+            _encode_cursor(binding, high)
+        ):
+            final = render(len(units))
+            if len(final) <= max_bytes:
+                return final
         while high - low > 1:
             middle = (low + high) // 2
             candidate = render(middle)
@@ -331,11 +340,6 @@ def lookup(
                 high = middle
         if best is not None:
             return best
-        # Even a long tail of small outcomes could fit without a continuation.
-        # Check on failure before declaring that the next unit cannot be sent.
-        final = render(len(units))
-        if len(final) <= max_bytes:
-            return final
     raise ValueError(
         "Byte budget cannot fit the next lookup page; increase --max-bytes"
     )

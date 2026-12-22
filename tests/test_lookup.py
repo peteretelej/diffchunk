@@ -242,6 +242,27 @@ def test_exact_output_boundary(tmp_path, run, text):
     run(patch, *flags, "--max-bytes", str(len(raw) - 1), error="Byte budget")
 
 
+@pytest.mark.parametrize("text,count", [(False, 100), (True, 30)])
+def test_complete_page_can_be_smaller_than_partial_page(tmp_path, run, text, count):
+    patch = tmp_path / "empty.diff"
+    patch.write_bytes(b"")
+    flags = ["--text"] if text else []
+    for number in range(1, count + 1):
+        flags.extend(("--section-id", str(number)))
+    complete, raw = run(patch, *flags)
+    assert run(patch, *flags, "--max-bytes", str(len(raw)))[1] == raw
+
+    flags.extend(("--max-bytes", str(len(raw) - 1)))
+    first, _ = run(patch, *flags)
+    assert not first["delivery_complete"]
+    last, _ = run(patch, *flags, "--continuation", first["continuation"])
+    assert last["delivery_complete"] and last["continuation"] is None
+    assert (
+        first["missing_section_ids"] + last["missing_section_ids"]
+        == complete["missing_section_ids"]
+    )
+
+
 @pytest.mark.parametrize("text", [False, True])
 @pytest.mark.parametrize("inventory", [False, True])
 def test_reassemble_pages(tmp_path, run, text, inventory):
