@@ -7,6 +7,8 @@ import sys
 from importlib.metadata import version
 from typing import Any
 
+from .comparison import PARSER_COMPATIBILITY
+from .lookup import lookup, normalize_selection, parse_provenance, read_comparison
 from .models import FormatMode
 from .tools import DiffChunkTools, resolve_load_options
 
@@ -19,7 +21,18 @@ _OPERATIONS = {
     "find": "Find chunks containing matching file paths",
     "file": "Retrieve the complete diff for one matching file",
     "files": "Retrieve complete diffs for matching files within a byte budget",
+    "lookup": "Query exact source coordinates and original patch inventory",
 }
+
+
+def _add_preparation_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--encoding", default="auto", help="Patch encoding (default auto)"
+    )
+    command.add_argument("--repository", help="Caller-supplied repository identity")
+    command.add_argument("--old-revision", help="Caller-supplied old revision")
+    command.add_argument("--new-revision", help="Caller-supplied new revision")
+    command.add_argument("--comparison-settings", help="Caller-supplied JSON object")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -63,7 +76,7 @@ def _parser() -> argparse.ArgumentParser:
             operation,
             help=description,
             description=description,
-            parents=[] if operation == "info" else [live],
+            parents=[] if operation in {"info", "lookup"} else [live],
             allow_abbrev=False,
         )
         command.add_argument(
@@ -97,6 +110,29 @@ def _parser() -> argparse.ArgumentParser:
         default=20000,
         help="Files payload byte limit (default 20000)",
     )
+    lookup_command = commands["lookup"]
+    lookup_command.add_argument("--patch", required=True, help="Local patch file path")
+    _add_preparation_options(lookup_command)
+    lookup_command.add_argument(
+        "--inventory", action="store_true", help="List original sections"
+    )
+    lookup_command.add_argument(
+        "--path", action="append", default=[], help="Exact old or new path (repeatable)"
+    )
+    lookup_command.add_argument(
+        "--section-id",
+        action="append",
+        type=int,
+        default=[],
+        help="One-based section ID (repeatable)",
+    )
+    lookup_command.add_argument(
+        "--max-bytes",
+        type=int,
+        default=20000,
+        help="Complete output byte limit (default 20000)",
+    )
+    lookup_command.add_argument("--continuation", help="Resume an incomplete lookup")
     return parser
 
 
@@ -145,8 +181,44 @@ def _info() -> dict[str, Any]:
         "operations": list(_OPERATIONS),
         "readable_formats": [],
         "writable_formats": [],
-        "parser_compatibility": None,
+        "parser_compatibility": PARSER_COMPATIBILITY,
     }
+
+
+def _encode_response(operation: str, result: Any, text: bool) -> bytes:
+    if text and isinstance(result, str):
+        output = result
+    else:
+        output = json.dumps(
+            {
+                "response_version": RESPONSE_VERSION,
+                "operation": operation,
+                "result": result,
+            },
+            ensure_ascii=False,
+            indent=2 if text else None,
+            separators=None if text else (",", ":"),
+        )
+    return output.encode("utf-8") + b"\n"
+
+
+def _lookup_response(args: argparse.Namespace) -> bytes:
+    selection = normalize_selection(args.inventory, args.path, args.section_id)
+    provenance = parse_provenance(
+        args.repository, args.old_revision, args.new_revision, args.comparison_settings
+    )
+    comparison = read_comparison(args.patch, args.encoding, provenance)
+    return lookup(
+        comparison,
+        selection,
+        response_version=RESPONSE_VERSION,
+        text=args.text,
+        max_bytes=args.max_bytes,
+        continuation=args.continuation,
+        encode_response=lambda result: _encode_response(
+            args.operation, result, args.text
+        ),
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -157,22 +229,12 @@ def main(argv: list[str]) -> int:
         return 0
     args = parser.parse_args(argv)
     try:
-        result = _info() if args.operation == "info" else _live_result(args)
-        if args.text and isinstance(result, str):
-            output = result
+        if args.operation == "lookup":
+            output = _lookup_response(args)
         else:
-            response = {
-                "response_version": RESPONSE_VERSION,
-                "operation": args.operation,
-                "result": result,
-            }
-            output = json.dumps(
-                response,
-                ensure_ascii=False,
-                indent=2 if args.text else None,
-                separators=None if args.text else (",", ":"),
-            )
-        sys.stdout.buffer.write(output.encode("utf-8") + b"\n")
+            result = _info() if args.operation == "info" else _live_result(args)
+            output = _encode_response(args.operation, result, args.text)
+        sys.stdout.buffer.write(output)
     except Exception as e:  # noqa: BLE001 - report operation failures at the CLI boundary
         print(f"Error: {e}", file=sys.stderr)
         return 1

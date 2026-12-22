@@ -28,7 +28,8 @@ def _run_cli(*args):
 
 
 @pytest.mark.parametrize(
-    "operation", [None, "info", "summary", "list", "chunk", "find", "file", "files"]
+    "operation",
+    [None, "info", "summary", "list", "chunk", "find", "file", "files", "lookup"],
 )
 def test_one_shot_help(operation):
     args = ["cli", operation, "--help"] if operation else ["cli"]
@@ -49,10 +50,19 @@ def test_one_shot_info_and_module_boundary():
         "operation": "info",
         "result": {
             "package_version": version("diffchunk"),
-            "operations": ["info", "summary", "list", "chunk", "find", "file", "files"],
+            "operations": [
+                "info",
+                "summary",
+                "list",
+                "chunk",
+                "find",
+                "file",
+                "files",
+                "lookup",
+            ],
             "readable_formats": [],
             "writable_formats": [],
-            "parser_compatibility": None,
+            "parser_compatibility": 1,
         },
     }
     boundary = subprocess.run(
