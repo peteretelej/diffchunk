@@ -278,6 +278,8 @@ def test_absent_side_accepts_contiguous_hunks():
         "diff --git a/x b/y\nrename from x\nrename to y\n--- a/x\n+++ b/y\n",
         "diff --git a/x b/y\ncopy from x\ncopy to y\n--- a/x\n+++ b/y\n",
         "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n--- a/x\n+++ b/x\n",
+        "diff --git a/x b/y\nrename from x\nrename to y\nindex 1234567..abcdef0\n",
+        "diff --git a/x b/y\ncopy from x\ncopy to y\nindex 1234567..abcdef0\n",
         "diff --git a/x b/y\nsimilarity index 80%\nrename from x\nrename to y\n",
         "diff --git a/x b/y\nsimilarity index 0%\ncopy from x\ncopy to y\n",
         "diff --git a/x b/x\ndissimilarity index 80%\nold mode 100644\nnew mode 100755\n",

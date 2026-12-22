@@ -420,6 +420,13 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
         if similarity is not None and similarity < 100 and not edits:
             raise ValueError("Git similarity metadata indicates missing edits")
         if (
+            not edits
+            and not (added or deleted)
+            and index_labels is not None
+            and index_labels[0] != index_labels[1]
+        ):
+            raise ValueError("Git index metadata indicates missing edits")
+        if (
             (added or deleted)
             and not edits
             and not _identifies_empty_file(index_labels, added)

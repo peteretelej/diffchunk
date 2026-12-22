@@ -71,6 +71,41 @@ def test_literal_relative_tilde_and_home_are_distinct(tmp_path, monkeypatch, inv
     invoke("info", "--file", "./~/s", "--verify-patch", "~/p", error="Patch digest")
 
 
+@pytest.mark.parametrize("suffix", ["", section("next")], ids=["eof", "next-section"])
+def test_truncated_mode_and_content_change(tmp_path, invoke, suffix):
+    patch = tmp_path / "truncated.diff"
+    patch.write_bytes(
+        (
+            "diff --git a/x b/x\nold mode 100644\nnew mode 100755\n"
+            "index 3936cee6..61c741bf\n" + suffix
+        ).encode()
+    )
+    dest = tmp_path / "comparison.json"
+    error = "Git index metadata indicates missing edits"
+    invoke("lookup", "--patch", patch, "--path", "x", error=error)
+    invoke("index", "--patch", patch, "--out", dest, error=error)
+    assert not dest.exists()
+
+
+def test_mode_only_and_mode_with_content_changes(tmp_path, invoke):
+    patch = tmp_path / "mode.diff"
+    patch.write_bytes(
+        b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\nindex 3936cee6..3936cee6\n"
+        b"diff --git a/y b/y\nold mode 100644\nnew mode 100755\nindex 3936cee6..61c741bf\n"
+        b"--- a/y\n+++ b/y\n@@ -1 +1 @@\n-old\n+new\n"
+        b"diff --git a/z b/z\nold mode 100644\nnew mode 100755\nindex 3936cee6..61c741bf\n"
+        b"Binary files a/z and b/z differ\n"
+    )
+    dest = tmp_path / "comparison.json"
+    invoke("index", "--patch", patch, "--out", dest)
+    for source in [("--patch", patch), ("--file", dest)]:
+        result = invoke("lookup", *source, "--path", "x", "--path", "y", "--path", "z")
+        mode, text, binary = result["sections"]
+        assert mode["kind"] == "mode" and mode["edits"] == []
+        assert text["kind"] == "modify" and len(text["edits"]) == 1
+        assert binary["reason"] == "binary" and binary["edits"] is None
+
+
 def test_omitted_deletion_body_preserves_inventory(tmp_path, invoke):
     patch = tmp_path / "irreversible.diff"
     patch.write_bytes(
