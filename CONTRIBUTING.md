@@ -2,6 +2,8 @@
 
 ## Setup
 
+Use Python 3.11 or newer. The repository pins 3.11 to test the minimum supported version.
+
 ```bash
 # Install uv
 curl -LsSf https://astral.sh/uv/install.sh | sh  # Linux/macOS
@@ -55,7 +57,7 @@ uv run python -m src.main
 From the repository root, use [Smokepod 1.4.0](https://github.com/peteretelej/smokepod/releases/tag/v1.4.0) for your platform. Pass the executable path, including the `.exe` suffix on Windows.
 
 ```sh
-uv run --locked --python 3.10 python -I smoke/run.py --smokepod /path/to/smokepod
+uv run --locked --python 3.11 python -I smoke/run.py --smokepod /path/to/smokepod
 ```
 
 The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it.

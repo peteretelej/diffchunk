@@ -53,6 +53,16 @@ class ChunkInfo:
     file_details: list[dict[str, Any]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class HunkContinuation:
+    """The missing hunk header and lines consumed before a forced split."""
+
+    header_lines: int
+    hunk_header: str
+    old_offset: int
+    new_offset: int
+
+
 @dataclass
 class DiffChunk:
     """A chunk of diff content."""
@@ -65,6 +75,7 @@ class DiffChunk:
     sub_chunk_index: int | None = None
     file_line_counts: dict[str, int] = field(default_factory=dict)
     file_change_counts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    continuation: HunkContinuation | None = None
 
 
 class DiffSession:

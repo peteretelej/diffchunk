@@ -1,18 +1,21 @@
 """Diff file parsing functionality."""
 
 import fnmatch
+import io
 import logging
 import re
 from collections.abc import Iterator
 
 logger = logging.getLogger("diffchunk")
 
+_CHANGE = re.compile(r"^(?:\+(?!\+\+)|-(?!--))[^\S\n]*\S", re.MULTILINE)
+
 
 class DiffParser:
     """Parser for unified diff files."""
 
     def __init__(self):
-        self.file_header_pattern = re.compile(r"^diff --git a/(.*) b/(.*)$")
+        self.file_header_pattern = re.compile(r"diff --git a/(.*) b/(.*)")
         self.index_pattern = re.compile(r"^index [a-f0-9]+\.\.[a-f0-9]+")
         self.file_mode_pattern = re.compile(r"^(new|deleted) file mode")
         self.binary_pattern = re.compile(r"^Binary files .* differ$")
@@ -20,53 +23,30 @@ class DiffParser:
             r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
         )
 
-    def parse_diff_file(self, file_path: str) -> Iterator[tuple[list[str], str]]:
-        """Parse a diff file and yield (files, content) tuples."""
-        lines = self._read_diff_file(file_path)
-
-        if not lines:
-            return
-
-        current_files: list[str] = []
-        current_content: list[str] = []
-
-        for line in lines:
-            line = line.rstrip("\n\r")
-
-            if self.file_header_pattern.match(line):
-                if current_content and current_files:
-                    yield current_files, "\n".join(current_content)
-
-                match = self.file_header_pattern.match(line)
-                if match:
-                    file_a, file_b = match.groups()
-                    current_files = [file_a] if file_a == file_b else [file_a, file_b]
-                    current_content = [line]
-            else:
-                current_content.append(line)
-
-        if current_content and current_files:
-            yield current_files, "\n".join(current_content)
+    def parse_sections(self, data: bytes) -> Iterator[tuple[list[str], str]]:
+        """Yield original sections in patch order, including both names of a rename."""
+        text = self.decode(data)
+        start = None
+        names: list[str] = []
+        pos = 0
+        while True:
+            match = self.file_header_pattern.match(text, pos)
+            if match:
+                if start is not None:
+                    yield names, text[start : pos - 1]
+                old, new = match.groups()
+                names = [old] if old == new else [old, new]
+                start = pos
+            boundary = text.find("\ndiff --git a/", pos)
+            if boundary == -1:
+                break
+            pos = boundary + 1
+        if start is not None:
+            yield names, text[start:-1] if text.endswith("\n") else text[start:]
 
     def is_trivial_change(self, content: str) -> bool:
         """Check if change is trivial (whitespace only)."""
-        lines = content.split("\n")
-        meaningful_changes = []
-
-        for line in lines:
-            # Skip metadata lines
-            if line.startswith(
-                ("diff ", "index ", "+++", "---")
-            ) or self.hunk_header_pattern.match(line):
-                continue
-
-            # Check actual changes
-            if line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
-                stripped = line[1:].strip()
-                if stripped:  # Non-empty after removing +/- and whitespace
-                    meaningful_changes.append(line)
-
-        return len(meaningful_changes) == 0
+        return _CHANGE.search(content) is None
 
     def count_changes(self, content: str) -> tuple[int, int]:
         """Count added and removed body lines in diff content.
@@ -74,13 +54,12 @@ class DiffParser:
         Returns (added, removed). File metadata lines (---/+++), hunk
         headers, and context lines count toward neither total.
         """
-        added = 0
-        removed = 0
-        for line in content.split("\n"):
-            if line.startswith("+") and not line.startswith("+++"):
-                added += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                removed += 1
+        added = content.count("\n+") - content.count("\n+++")
+        removed = content.count("\n-") - content.count("\n---")
+        if content.startswith("+") and not content.startswith("+++"):
+            added += 1
+        elif content.startswith("-") and not content.startswith("---"):
+            removed += 1
         return added, removed
 
     def is_generated_file(self, files: list[str]) -> bool:
@@ -136,38 +115,39 @@ class DiffParser:
 
         return True  # Include by default if no patterns specified
 
-    def _read_diff_file(self, file_path: str) -> list[str]:
-        """Read diff file with encoding detection."""
+    @staticmethod
+    def decode(data: bytes) -> str:
+        """Decode the verified bytes with universal newlines."""
         import chardet
 
-        # Detect encoding from sample
-        with open(file_path, "rb") as f:
-            sample = f.read(8192)
-        result = chardet.detect(sample, exclude_encodings=["utf-7"])
+        result = chardet.detect(data[:8192], exclude_encodings=["utf-7"])
 
         # Use detected encoding if confident, otherwise UTF-8
         encoding = (
             result.get("encoding") if result.get("confidence", 0) > 0.7 else "utf-8"
         )
         logger.debug(
-            "Detected encoding %s (confidence %.1f) for %s",
+            "Detected encoding %s (confidence %.1f)",
             encoding,
             result.get("confidence", 0),
-            file_path,
         )
 
         try:
-            with open(file_path, "r", encoding=encoding) as f:
+            with io.TextIOWrapper(io.BytesIO(data), encoding=encoding) as f:
                 content = f.read()
         except UnicodeDecodeError:
-            # Fallback with error replacement
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            with io.TextIOWrapper(
+                io.BytesIO(data), encoding="utf-8", errors="replace"
+            ) as f:
                 content = f.read()
 
-        # Strip BOM if present
         content = content.removeprefix("\ufeff")
-
-        return content.splitlines(keepends=True)
+        # The old splitlines(keepends=True) kept these separators as content
+        # and still started a new line after each one.
+        for separator in "\v\f\x1c\x1d\x1e\x85\u2028\u2029":
+            if separator in content:
+                content = content.replace(separator, separator + "\n")
+        return content
 
     @staticmethod
     def reduce_context(content: str, context_lines: int) -> str:
@@ -358,4 +338,6 @@ class DiffParser:
 
     def count_lines(self, content: str) -> int:
         """Count meaningful lines in diff content."""
-        return len([line for line in content.split("\n") if line.strip()])
+        return len(
+            [line for line in content.split("\n") if line and not line.isspace()]
+        )

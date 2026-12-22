@@ -1,7 +1,11 @@
 """Tests for get_file_diffs, unload_diff, the shared session accessor, and per-file added/removed counts."""
 
 import json
-import re
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
@@ -121,22 +125,22 @@ class TestBatchResolution:
     def test_single_parse_pass_for_whole_batch(
         self, tools, batch_diff_path, monkeypatch
     ):
-        """One parse_diff_file call serves the entire batch."""
+        """A load and repeated single and batch reads share one parse."""
+        parser = tools.chunker.parser
+        parse = Mock(wraps=parser.parse_sections)
+        monkeypatch.setattr(parser, "parse_sections", parse)
+
+        read = Mock(wraps=tools._read_bytes)
+        monkeypatch.setattr(tools, "_read_bytes", read)
         tools.load_diff(batch_diff_path)
-        calls = []
-        original = tools.chunker.parser.parse_diff_file
-
-        def counting(path):
-            calls.append(path)
-            return original(path)
-
-        monkeypatch.setattr(tools.chunker.parser, "parse_diff_file", counting)
-
-        tools.get_file_diffs(
-            batch_diff_path, ["src/main.py", "src/Utils.py", "docs/readme.md"]
-        )
-
-        assert len(calls) == 1
+        paths = ["src/main.py", "src/Utils.py", "docs/readme.md"]
+        single = tools.get_file_diff(batch_diff_path, paths[0])
+        for _ in range(2):
+            files = tools.get_file_diffs(batch_diff_path, paths)["files"]
+            assert [file["path"] for file in files] == paths
+            assert files[0]["diff"] == single
+        parse.assert_called_once()
+        assert read.call_count == 4
 
 
 class TestBatchValidation:
@@ -254,32 +258,94 @@ class TestUnload:
         assert len(tools.sessions) == 0
 
 
-class TestAccessorReloadOnMiss:
-    def test_reload_on_divergent_key(self, tools, batch_diff_path, monkeypatch):
-        """A diverged cache key reloads through the accessor instead of raising."""
+class TestSnapshots:
+    def test_same_size_replacement(self, tools, batch_diff_path):
+        path = Path(batch_diff_path)
         tools.load_diff(batch_diff_path)
-        monkeypatch.setattr(tools, "_get_file_key", lambda p: "divergent-key")
+        original = path.stat()
+        path.write_bytes(path.read_bytes().replace(b"added line", b"other line"))
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
 
         result = tools.get_file_diffs(batch_diff_path, ["src/main.py"])
+        assert "+other line one" in result["files"][0]["diff"]
+        assert "+other line one" in tools.get_chunk(batch_diff_path, 1)
 
-        assert [f["path"] for f in result["files"]] == ["src/main.py"]
-        assert "divergent-key" in tools.sessions
+    def test_replacement_during_load(self, tools, batch_diff_path, monkeypatch):
+        path = Path(batch_diff_path)
+        parser = tools.chunker.parser
+        parse = parser.parse_sections
 
-    def test_persistent_miss_raises_sanitized_error(
-        self, tools, batch_diff_path, monkeypatch
-    ):
-        """A key that never matches raises ValueError naming the file path."""
+        def replacing(data):
+            yield from parse(data)
+            path.write_text(BATCH_DIFF.replace("main.py", "next.py"), encoding="utf-8")
+
+        monkeypatch.setattr(parser, "parse_sections", replacing)
+        first = tools.get_file_diff(batch_diff_path, "src/main.py")
+        assert first.startswith("diff --git a/src/main.py")
+        assert tools.find_chunks_for_files(batch_diff_path, "src/main.py") == []
+        assert tools.get_file_diff(batch_diff_path, "src/next.py").startswith(
+            "diff --git a/src/next.py"
+        )
+
+    def test_unload_during_parse(self, tools, batch_diff_path, monkeypatch):
+        parser = tools.chunker.parser
+        parse = parser.parse_sections
+        started, resume = Event(), Event()
+
+        def paused(data):
+            started.set()
+            assert resume.wait(5)
+            return parse(data)
+
         tools.load_diff(batch_diff_path)
-        calls = {"n": 0}
+        monkeypatch.setattr(parser, "parse_sections", paused)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            load = pool.submit(tools.load_diff, batch_diff_path)
+            try:
+                assert started.wait(5)
+                assert tools.unload_diff(batch_diff_path)["unloaded"]
+            finally:
+                resume.set()
+            with pytest.raises(ValueError) as error:
+                load.result(timeout=5)
+        assert (
+            str(error.value)
+            == f"No diff session available for {batch_diff_path} after reload"
+        )
+        assert not tools.get_current_overview()["loaded"]
+        assert tools._index is None
 
-        def alternating(path):
-            calls["n"] += 1
-            return f"key-{calls['n']}"
+    def test_eviction_preserves_session_filters(self, tools, batch_diff_path, tmp_path):
+        tools.load_diff(batch_diff_path, include_patterns="*.py", context_lines=0)
+        other = write_diff(tmp_path, "other.diff", BATCH_DIFF)
+        tools.load_diff(other)
+        assert "context after" not in tools.get_chunk(batch_diff_path, 1)
+        assert "context after" in tools.get_file_diff(batch_diff_path, "src/main.py")
+        with pytest.raises(ValueError, match="No file matching"):
+            tools.get_file_diff(batch_diff_path, "docs/readme.md")
+        batch = tools.get_file_diffs(batch_diff_path, ["docs/readme.md"])
+        assert "+doc addition" in batch["files"][0]["diff"]
+        assert tools.unload_diff(other)["remaining_sessions"] == 1
+        assert tools._index is not None
+        tools.unload_diff(batch_diff_path)
+        assert tools._index is None
 
-        monkeypatch.setattr(tools, "_get_file_key", alternating)
-
-        with pytest.raises(ValueError, match=re.escape(batch_diff_path)):
-            tools._get_session(batch_diff_path)
+    @pytest.mark.parametrize("budget", [1, len(BATCH_DIFF.encode()) + 100])
+    def test_over_budget_reparses_once_per_file_request(
+        self, tools, batch_diff_path, budget, monkeypatch
+    ):
+        monkeypatch.setattr("src.tools._MAX_INDEX_BYTES", budget)
+        parser = tools.chunker.parser
+        parse = Mock(wraps=parser.parse_sections)
+        monkeypatch.setattr(parser, "parse_sections", parse)
+        paths = ["src/main.py", "src/Utils.py"]
+        files = tools.get_file_diffs(batch_diff_path, paths)["files"]
+        assert [file["path"] for file in files] == paths
+        tools.get_chunk(batch_diff_path, 1)
+        assert parse.call_count == 1
+        assert tools.get_file_diff(batch_diff_path, paths[0]) == files[0]["diff"]
+        assert parse.call_count == 2
+        assert tools._index is None
 
 
 class TestFileChangeCounts:
@@ -590,7 +656,9 @@ class TestMultiSectionFileCounts:
         chunk = tools.list_chunks(path)["chunks"][0]
         section_lines = [
             tools.chunker.parser.count_lines(content)
-            for _, content in tools.chunker.parser.parse_diff_file(path)
+            for _, content in tools.chunker.parser.parse_sections(
+                Path(path).read_bytes()
+            )
         ]
 
         assert sum(d["lines"] for d in chunk["file_details"]) == chunk["lines"]

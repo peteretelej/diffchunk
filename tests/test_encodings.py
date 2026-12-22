@@ -92,9 +92,9 @@ class TestAdversarialUtf7:
         assert result["chunks"] > 0, f"{fixture_name} should parse successfully"
         assert result["files"] > 0, f"{fixture_name} should contain files"
 
-        lines = tools.chunker.parser._read_diff_file(str(path))
-        expected = path.read_text(encoding="utf-8").splitlines()
-        assert [line.rstrip("\n\r") for line in lines] == expected, (
+        decoded = tools.chunker.parser.decode(path.read_bytes())
+        expected = path.read_text(encoding="utf-8")
+        assert decoded == expected, (
             f"{fixture_name} content was mangled by encoding detection"
         )
 
