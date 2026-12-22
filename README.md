@@ -65,6 +65,133 @@ Then update your MCP client configuration to call `diffchunk-mcp` directly:
 }
 ```
 
+## Command-line navigation
+
+The installed `diffchunk-mcp` executable also supports one-shot commands against a local patch. Each command exits when it has produced its result. Run `diffchunk-mcp` without arguments to start the MCP server.
+
+```bash
+diffchunk-mcp cli info
+diffchunk-mcp cli summary --patch changes.diff
+diffchunk-mcp cli list --patch changes.diff
+diffchunk-mcp cli chunk --patch changes.diff --number 1 --format annotated
+diffchunk-mcp cli find --patch changes.diff --pattern '*.py'
+diffchunk-mcp cli file --patch changes.diff --path src/main.py
+diffchunk-mcp cli files --patch changes.diff --path '*.py' --path README.md --max-bytes 20000
+```
+
+Run `diffchunk-mcp cli --help` for available commands and append `--help` to any command for its options. Patch paths may be absolute or relative to your working directory, and `~` expands to your home directory. File names and patterns refer to paths in the patch. Matching follows the corresponding MCP tool, including case-insensitive and glob matching. A single-file read must match one file in the current filtered view. A batch can also return files filtered out of a non-empty view.
+
+Each live command accepts these load options:
+
+| Option | Default |
+| --- | --- |
+| `--max-chunk-lines N` | 1000 |
+| `--max-chunk-bytes N` | `DIFFCHUNK_MAX_CHUNK_BYTES`, or 12000 if unset |
+| `--skip-trivial` / `--no-skip-trivial` | Skip trivial changes |
+| `--skip-generated` / `--no-skip-generated` | Skip generated files |
+| `--include-patterns GLOBS` | All paths (comma-separated patterns) |
+| `--exclude-patterns GLOBS` | No extra exclusions (comma-separated patterns) |
+| `--context-lines N` | Keep all patch context (`0` keeps only changes) |
+
+Chunk numbers belong to the live view produced by the given patch and options. Use the same patch bytes and options when listing and retrieving chunks across invocations. `chunk --format` accepts `raw` (default), `annotated` and `compact`. `--no-include-context` omits the chunk heading. The chunk output guard uses `DIFFCHUNK_MAX_OUTPUT_BYTES` (default 19000) and reports `[TRUNCATED]` when applied. For `files`, the separate `--max-bytes` limit (default 20000) applies to the files payload, which contains whole files only and names omitted paths. These limits apply to the existing tool results inside the CLI response.
+
+Successful commands write one compact UTF-8 JSON object followed by a newline to stdout:
+
+```json
+{"response_version":1,"operation":"find","result":[1,2]}
+```
+
+The result carries the corresponding tool's native structured value or diff string. Add `--text` after the operation to display a readable result (plain diff for strings, indented JSON for structured responses). Exit status `0` means success or help, `2` means invalid command usage and `1` means an operation failed. Errors report a diagnostic on stderr. An empty or fully filtered patch can produce a successful empty result; requesting an individual chunk or file from that view produces an error.
+
+`cli info` returns the installed `package_version`, `response_version`, supported `operations`, `readable_formats`, `writable_formats`, and `parser_compatibility`. The current saved comparison format is version 1. Empty format lists indicate that saved comparisons are unavailable. The parser compatibility version identifies support for comparison lookup and is null when that capability is unavailable. Check the reported capabilities before selecting a command.
+
+### Exact comparison lookup
+
+`lookup` reads the original patch without live-view filters, context reduction or chunk limits. It reports original section identities and changed-line coordinates, independent of the chunk numbering. It has no dependency on an active server or checkout.
+
+```bash
+diffchunk-mcp cli lookup --patch changes.diff --inventory
+diffchunk-mcp cli lookup --patch changes.diff --path old.py --path new.py --section-id 3
+diffchunk-mcp cli lookup --patch changes.diff --inventory --repository example/project --old-revision BASE --new-revision HEAD
+```
+
+Select either `--inventory` or a detail batch with at least one `--path NAME` or `--section-id N`. Paths are case-sensitive, literal names from either side of the patch, including spaces and wildcard characters. Quote names when required by your shell. Section IDs are positive, one-based ordinals within this comparison. Results are in original patch order, with each matched section returned once even if several selectors match it. Repeated sections for one file retain distinct IDs. Repeated selectors are deduplicated in first-occurrence order within each selector type.
+
+The result includes `snapshot_id`, a SHA-256 identifier for the logical comparison, and `patch_sha256`, the digest of the exact bytes parsed. The direct lookup sets `patch_verified` to true because it hashes and parses those bytes in the same invocation. The `parser_compatibility` and `settings` fields identify the parser and effective encoding policy. Supply `--encoding NAME` to select an encoding explicitly (default `auto`). Optional `--repository`, `--old-revision`, `--new-revision` and `--comparison-settings` (a JSON object) populate `provenance`. Each absent value is null. For a merge-base comparison, use the resolved merge base as the old revision. Provenance is supplied by the caller and cannot be verified from the patch alone. Snapshot identity binds the raw digest, provenance, extraction settings and ordered facts, so moving a patch file does not change its identity.
+
+| Record field | Meaning |
+| --- | --- |
+| `id` | Comparison-local section ordinal |
+| `kind` | `add`, `delete`, `modify`, `rename`, `copy`, `mode` or `unsupported` |
+| `old_path`, `new_path` | Original side names, null on an absent side |
+| `old_mode`, `new_mode` | File modes, null if unavailable |
+| `binary` | Binary content change indicator |
+| `coordinate_status`, `reason` | `available` (null reason) or `unavailable` with a reason such as `binary` or `unsupported_gitlink` |
+| `edits` | Detail only. An ordered list of whole edit blocks with nullable `old` and `new` ranges. Each range uses inclusive one-based `start_line` and `end_line`. Empty list means known zero edits, null means unavailable coordinates. |
+| `edit_offset`, `section_final` | Detail only. Zero-based edit offset of this record fragment, and whether it delivers the section's last block. |
+
+For each edit, use the old path and old revision for its old range, and the new path and new revision for its new range. An edit may contribute changed lines to only one side. Inventory records contain no edits.
+
+`scope` reports the total `sections`, unsupported `omissions` and `complete` status across the supplied patch. A binary section remains in scope even when text coordinates are unavailable. Unsupported Git commit-pointer changes remain in the inventory and report omissions by section ID and reason. `totals` gives matched sections and requested and missing counts for the normalized selectors. The `missing_paths`, `missing_section_ids` and `omissions` arrays carry the actual outcomes once across the page sequence. Scope completeness only describes the supplied bytes.
+
+Generate a complete patch with `git diff --full-index` and avoid `-D` (`--irreversible-delete`), which omits deletion bodies. A header-only addition or deletion can also occur when a patch is cut off before its file markers. Diffchunk reports zero edits for such a section only when the full Git object IDs identify an empty file and an absent side. Abbreviated or missing IDs leave the section in the inventory as `unsupported` with reason `unconfirmed_empty_file` and count as an omission. A reader cannot detect lost content when a producer emits bytes identical to a complete patch.
+
+`--max-bytes N` is a positive limit on the complete emitted UTF-8 response, including the envelope, final newline and continuation token (default 20000). It also applies to indented JSON with `--text`. If `delivery_complete` is false, pass the returned `continuation` to a new invocation with the same patch bytes, provenance, effective extraction settings, normalized selectors, budget and output mode. A detail section can span pages at whole edit blocks. Join its fragments by `id` and `edit_offset`. The last page sets `delivery_complete` to true and `continuation` to null, even if source scope is incomplete. The token is versioned and checked for corruption and query changes. It is intended for local continuation and is unauthenticated.
+
+Invalid selectors, uncertain encoding, malformed comparison sections, invalid continuation or a budget too small for the next complete unit produce an operation error on stderr. Increase the budget and restart the lookup if a page cannot fit. The comparison reader is stricter than the live navigation parser to avoid guessing source coordinates.
+
+### Saved comparisons
+
+Prepare a caller-owned metadata file once, then reopen it from independent commands or processes. The original patch can be moved or removed after preparation.
+
+```bash
+diffchunk-mcp cli index --patch changes.diff --out comparison.json --repository example/project --old-revision BASE --new-revision HEAD
+diffchunk-mcp cli info --file comparison.json
+diffchunk-mcp cli lookup --file comparison.json --inventory
+diffchunk-mcp cli lookup --file comparison.json --path old.py --path new.py --section-id 3
+diffchunk-mcp cli lookup --file comparison.json --path new.py --expect-id SNAPSHOT_ID --verify-patch changes.diff
+```
+
+The `index` command accepts the same provenance and encoding options as direct patch lookup. It reads the original bytes once, extracts and validates facts, and publishes a complete new file. Relative and absolute input and output paths are supported. The receipt contains `format`, `format_version`, `parser_compatibility`, `snapshot_id`, `patch_sha256` and `counts` (`sections`, `edit_blocks`, `omissions`). Keep the receipt's snapshot ID with the calling workflow. The binary or unsupported outcome of a section is preserved, including its reason. Only unsupported sections count as omissions.
+
+`--out` must name a new file in an existing directory on a filesystem supporting atomic hard-link creation. If it already exists (including a symbolic link), preparation fails without replacing it. The command stages content in the destination directory, closes it and publishes atomically. Ordinary pre-publication failures leave no destination. A crash may leave a `.diffchunk-` staging file. If publication succeeds but the process exits before delivering the receipt, inspect the destination with `info --file` and reconcile its identity before retrying. A new preparation always needs a new destination, even when only the patch bytes, provenance or effective encoding have changed.
+
+`info --file` reports the receipt fields, effective `settings`, `provenance`, `scope`, `omissions_by_reason` and `patch_verified`, without returning individual sections or edit blocks. `lookup --file` supports the same selectors, projections, budgets, text output and continuation as direct lookup. Both accept optional `--expect-id` and `--verify-patch`. The expected ID constrains the comparison's bytes, settings, provenance and facts. Byte verification reads and hashes the actual supplied patch on every request, including resumed requests, without extracting its contents. Without it, results describe the historical bytes from preparation and report `patch_verified: false`. Keep verification and expected-ID constraints consistent when continuing a saved query. Direct lookup and bare `info` do not accept these constraints. Saved queries do not accept provenance or encoding overrides.
+
+Finite decimal settings must round-trip to the JSON numbers supported by the implementation. A value that would lose significant digits or underflow is rejected. Use a string for provenance values requiring arbitrary decimal precision.
+
+The saved file contains only metadata, caller-supplied provenance and source facts. It excludes patch bodies, source text and live session state, but its names and provenance may still be sensitive. Store it in a private directory and control access to that directory, especially on systems with inherited file permissions. The private file format is versioned independently of the public JSON response and the package. Integrity checks detect accidental corruption and incompatible or inconsistent files are rejected. The checksum and snapshot ID provide no authentication. An older reader may lack the command or reject a newer format or parser version. Check `cli info` before use and keep the original patch if you need to prepare a fresh comparison using a compatible build. Diffchunk never silently rebuilds a saved comparison. The caller owns file retention, relocation and removal, including across upgrades or uninstallation.
+
+#### Example consumer flow
+
+1. On each installation, run `diffchunk-mcp cli --help`, `diffchunk-mcp cli info` and `diffchunk-mcp cli lookup --help`. Require successful JSON discovery with response version 1, parser compatibility 1, `info`, `index` and `lookup` in `operations`, and support for writing or reading format 1 as appropriate. Use an absolute path to the installed executable when running from multiple processes. Close stdin, capture stdout and stderr, and impose a timeout on each invocation. Treat unexpected statuses, responses and timeouts as failures. If discovery fails, a known working live MCP or CLI workflow can still navigate the original patch independently.
+2. Prepare a pinned Git comparison. For example, in a shell with `main` and `HEAD` resolving to the intended commits, capture concrete revisions and generate the patch using Git. Keep the comparison directory private. The following commands use a POSIX-style shell.
+
+   ```sh
+   old=$(git merge-base main HEAD)
+   new=$(git rev-parse HEAD)
+   git diff --full-index --no-ext-diff --no-textconv --find-renames "$old" "$new" > changes.diff
+   diffchunk-mcp cli index --patch changes.diff --out comparison.json \
+     --repository example/project --old-revision "$old" --new-revision "$new"
+   ```
+
+   Retain the JSON receipt, including `result.snapshot_id` (represented by `SNAPSHOT_ID` below). Use null provenance by leaving the corresponding flags out when revisions or repository identity are unknown. The patch digest and receipt do not verify the supplied Git revisions.
+3. Before leaving the preparer's context, optionally verify the saved comparison against the actual patch bytes. Move the metadata to any caller-selected location after the writer exits; the readers need only that file and the retained receipt. In this example `/absolute/path/` denotes an existing local directory and `SNAPSHOT_ID` should be replaced with the receipt's value.
+
+   ```sh
+   diffchunk-mcp cli info --file comparison.json --expect-id SNAPSHOT_ID --verify-patch changes.diff
+   mv comparison.json /absolute/path/comparison.json
+   diffchunk-mcp cli info --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID
+   diffchunk-mcp cli lookup --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID --inventory
+   diffchunk-mcp cli lookup --file /absolute/path/comparison.json --expect-id SNAPSHOT_ID \
+     --path old.py --path new.py --section-id 3 --max-bytes 20000
+   ```
+
+   Inspect `result.patch_verified` on every response. It is false on the historical saved reads above that omit `--verify-patch`. Inventory names and IDs identify candidate detail selections. Missing selectors did not match a section; omissions identify inventory sections whose extraction is unsupported. Use `scope.complete` for extraction coverage and `delivery_complete` for pagination. When delivery is incomplete, repeat the exact lookup with `--continuation TOKEN` (the returned value) until delivery is complete. Retain the same identity, selectors, verification, mode and byte budget, and bound each invocation's wait. `--text` is available for interactive display; JSON is the machine-readable default.
+4. For a rename with `old_path: "old.py"`, `new_path: "new.py"` and a replacement at old and new line 11, retrieve the old source from `git show "$old:old.py"` and the new source from `git show "$new:new.py"`. Use each inclusive range with its own file and revision. For a pure deletion, the edit's new range is null. Unknown revision provenance requires separately establishing the right source. To view the actual patch text, use `diffchunk-mcp cli file --patch changes.diff --path new.py` or locate an annotated chunk using `cli list` and `cli chunk`. Keep the original patch if text or byte verification will be needed later.
+
+The metadata file saves fresh readers from re-reading and extracting the patch, but each invocation still starts a process and validates the metadata. Smaller coordinate responses can reduce the bytes a client needs to consume; process launches, page counts and elapsed time depend on the patch and query. Remove the files when the calling workflow no longer needs them.
+
 ## Usage
 
 Your AI assistant can now handle massive changesets that previously caused failures in Cline, Roocode, Cursor, and other tools.
