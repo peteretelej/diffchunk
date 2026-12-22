@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/peteretelej/diffchunk/actions/workflows/ci.yml/badge.svg)](https://github.com/peteretelej/diffchunk/actions/workflows/ci.yml)
 [![PyPI version](https://img.shields.io/pypi/v/diffchunk.svg)](https://pypi.org/project/diffchunk/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 
@@ -26,7 +26,7 @@ MCP server with 7 navigation tools:
 
 ## Setup
 
-**Prerequisite:** Install [uv](https://docs.astral.sh/uv/getting-started/installation/) (an extremely fast Python package manager) which provides the `uvx` command.
+Diffchunk requires Python 3.11 or newer. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) to run the server with `uvx`. The server's Python version is independent of the project you review.
 
 Add to your MCP client configuration:
 
@@ -35,7 +35,7 @@ Add to your MCP client configuration:
   "mcpServers": {
     "diffchunk": {
       "command": "uvx",
-      "args": ["--from", "diffchunk", "diffchunk-mcp"]
+      "args": ["--python", ">=3.11", "--from", "diffchunk", "diffchunk-mcp"]
     }
   }
 }
@@ -47,7 +47,7 @@ Add to your MCP client configuration:
 
 ```bash
 # Install with uv (adds diffchunk-mcp to PATH)
-uv tool install diffchunk
+uv tool install --python ">=3.11" diffchunk
 
 # Or install with pip
 pip install diffchunk
@@ -280,13 +280,13 @@ This composes with `format` - context is reduced at load time, then formatting i
 
 ## Performance
 
-- Efficiently handles 100k+ line diffs
-- Memory efficient streaming
-- Auto-reload on file changes
+Each lookup reads the diff and checks its contents, even if the file size and modification time are unchanged. The server reuses loaded chunks and keeps one index of original file sections for repeated file reads. It skips caching the index if the diff or estimated index size exceeds 16 MiB.
+
+The limit applies only to that index. Loaded chunks stay in memory until you call `unload_diff` for their path or stop the server.
 
 ## Stability and Versioning
 
-diffchunk is stable (`Development Status :: 5 - Production/Stable`) and follows semantic versioning. CI tests the release floor on Python 3.10. Starting with 1.0.0, the following surface is locked:
+diffchunk is stable (`Development Status :: 5 - Production/Stable`) and follows semantic versioning. CI tests the release floor on Python 3.11. Starting with 1.0.0, the following surface is locked:
 
 - **Tool names**: `load_diff`, `list_chunks`, `get_chunk`, `find_chunks_for_files`, `get_file_diff`, `get_file_diffs`, `unload_diff`
 - **Parameter names**: including `load_diff`'s optional parameters (`max_chunk_lines`, `max_chunk_bytes`, `skip_trivial`, `skip_generated`, `include_patterns`, `exclude_patterns`, `context_lines`) and `get_chunk`'s `format`

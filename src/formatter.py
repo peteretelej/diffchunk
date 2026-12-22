@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from .models import FormatMode
+from .models import FormatMode, HunkContinuation
 
 
 @dataclass
@@ -36,7 +36,7 @@ class FileSection:
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 
 
-def _parse_hunk_header(line: str) -> tuple | None:
+def _parse_hunk_header(line: str) -> tuple[int, int, str | None] | None:
     """Parse an @@ header line into (old_start, new_start, function_context).
 
     Returns None if the line is not a valid hunk header.
@@ -51,11 +51,15 @@ def _parse_hunk_header(line: str) -> tuple | None:
     return old_start, new_start, func_ctx
 
 
-def _parse_file_sections(content: str) -> list[FileSection]:
+def _parse_file_sections(
+    content: str, continuation: HunkContinuation | None = None
+) -> list[FileSection]:
     """Split chunk content into file sections and their hunks."""
     sections: list[FileSection] = []
     # Strip trailing newline to avoid spurious empty context line at end
     lines = content.rstrip("\n").split("\n")
+    if continuation:
+        lines.insert(continuation.header_lines, continuation.hunk_header)
 
     current_path: str | None = None
     current_hunks: list[Hunk] = []
@@ -99,7 +103,11 @@ def _parse_file_sections(content: str) -> list[FileSection]:
         parsed = _parse_hunk_header(line)
         if parsed is not None:
             _flush_hunk()
-            old_line, new_line, current_func_ctx = parsed[0], parsed[1], parsed[2]
+            old_line, new_line, current_func_ctx = parsed
+            if continuation:
+                old_line += continuation.old_offset
+                new_line += continuation.new_offset
+                continuation = None
             in_hunk = True
             continue
 
@@ -186,9 +194,11 @@ def _has_added_or_context_lines(hunk: Hunk) -> bool:
     return any(hl.type in ("added", "context") for hl in hunk.lines)
 
 
-def _format_annotated(content: str, chunk_files: list[str]) -> str:
+def _format_annotated(
+    content: str, chunk_files: list[str], continuation: HunkContinuation | None = None
+) -> str:
     """Format chunk content into annotated format with line numbers and hunk separation."""
-    sections = _parse_file_sections(content)
+    sections = _parse_file_sections(content, continuation)
 
     if not sections:
         # No parseable diff content, return as-is
@@ -213,13 +223,15 @@ def _format_annotated(content: str, chunk_files: list[str]) -> str:
     return "\n".join(output_parts)
 
 
-def _format_compact(content: str, chunk_files: list[str]) -> str:
+def _format_compact(
+    content: str, chunk_files: list[str], continuation: HunkContinuation | None = None
+) -> str:
     """Format chunk content into compact format: only new hunks (context + added lines).
 
     Omits removed lines and __old hunk__ sections entirely.
     Keeps ## File: headers and __new hunk__ markers for structure.
     """
-    sections = _parse_file_sections(content)
+    sections = _parse_file_sections(content, continuation)
 
     if not sections:
         return content
@@ -239,13 +251,19 @@ def _format_compact(content: str, chunk_files: list[str]) -> str:
     return "\n".join(output_parts)
 
 
-def format_chunk(content: str, mode: FormatMode, chunk_files: list[str]) -> str:
+def format_chunk(
+    content: str,
+    mode: FormatMode,
+    chunk_files: list[str],
+    continuation: HunkContinuation | None = None,
+) -> str:
     """Format chunk content according to the specified mode.
 
     Args:
         content: Raw diff chunk content.
         mode: The format mode to apply.
         chunk_files: List of file paths in this chunk.
+        continuation: Hunk position when this chunk starts inside a hunk.
 
     Returns:
         Formatted content string.
@@ -253,7 +271,7 @@ def format_chunk(content: str, mode: FormatMode, chunk_files: list[str]) -> str:
     if mode == FormatMode.RAW:
         return content
     if mode == FormatMode.ANNOTATED:
-        return _format_annotated(content, chunk_files)
+        return _format_annotated(content, chunk_files, continuation)
     if mode == FormatMode.COMPACT:
-        return _format_compact(content, chunk_files)
+        return _format_compact(content, chunk_files, continuation)
     return content

@@ -137,7 +137,7 @@ def get_file_diffs(
 - `omitted` – Found-but-dropped paths when the byte cap stopped addition (whole files only). `truncated` is true iff `omitted` is non-empty.
 - `bytes` – Encoded size of the returned `files` payload.
 
-One `parse_diff_file` pass serves the entire batch. Raises `ValueError` when `file_paths` is not a non-empty list of non-empty strings or `max_bytes` is not a positive integer.
+One index of original sections serves the entire batch, including files excluded from the chunk view. An empty session still returns the empty batch result. Raises `ValueError` when `file_paths` is not a non-empty list of non-empty strings or `max_bytes` is not a positive integer.
 
 ### unload_diff
 
@@ -147,7 +147,7 @@ def unload_diff(absolute_file_path: str) -> Dict[str, Any]
 
 **Returns:** `{"unloaded": bool, "file_path": str, "remaining_sessions": int}`
 
-Removes the session for the diff file's cache key. Unloading a path that was never loaded is a success with `unloaded: false` - tools auto-load again on next access. This is the only session removal path (no TTL or auto-expiry). Registered with `readOnlyHint=False` since it mutates server session state.
+Removes every session for the canonical path and its cached file index, even if the file has been deleted. Reads already in progress cannot repopulate the removed entries. Unloading a path that was never loaded succeeds with `unloaded: false`. Tools auto-load again on next access. Sessions have no expiry. Registered with `readOnlyHint=False` since it mutates server session state.
 
 ### get_current_overview
 
@@ -176,6 +176,7 @@ class DiffChunk:
     file_change_counts: Dict[str, tuple[int, int]] = field(
         default_factory=dict
     )  # Per-file (added, removed)
+    continuation: HunkContinuation | None = None
 
 
 @dataclass
@@ -211,17 +212,16 @@ class DiffStats:
 
 ### State Management
 
-- **File Key:** `canonical_path + "#" + content_hash[:16]`
-- **Sessions:** `Dict[file_key, DiffSession]`
-- **Auto-loading:** Tools load diff files on first access
-- **Change Detection:** SHA-256 content hashing triggers reload
+Each lookup reads the file once. The canonical path and full SHA-256 digest of those bytes identify a session. On a miss the parser consumes those same bytes. An explicit `load_diff` replaces the chunk view for that key with the requested filters, context and chunk limits.
+
+The server retains at most one index mapping names to original sections in patch order. A rename contributes both names. A single-file lookup first matches against the filtered chunk view. A batch matches against the originals. Evicting the index leaves the chunk view intact. The next file lookup rebuilds the index from the verified bytes.
 
 ### Chunking Strategy
 
 1. **Target Size:** 80% of `max_chunk_lines` (default 1000) for buffer
 2. **Boundaries:** Prefer file boundaries, split at hunk headers if needed
-3. **Large Files:** Split at `@@ ... @@` hunk boundaries
-4. **Sub-chunks:** Track parent file and index for oversized files
+3. **Large Files:** Prefer `@@ ... @@` boundaries. The line limit can force a split inside a hunk.
+4. **Sub-chunks:** Track the parent file and part number. For a continuation, the formatter uses the original hunk header and the old and new line offsets. Raw text and counts stay unchanged.
 5. **Context:** Preserve diff headers in each chunk
 
 ### Path Handling
@@ -331,6 +331,6 @@ When `exclude_patterns` is used with `load_diff`, the `files_excluded` count rep
 ## Performance
 
 - Target: <1 second for 100k+ line diffs
-- Memory efficient streaming
-- Lazy chunk loading
+- Skip index retention if input bytes or the estimated size of the index exceed 16 MiB. The estimate includes the dictionary, names, lists and section strings and counts shared rename sections twice.
+- The index budget excludes loaded chunks and temporary memory used while parsing.
 - File-based input (no parameter size limits)

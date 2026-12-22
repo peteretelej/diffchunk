@@ -2,6 +2,7 @@
 
 import pytest
 
+from src.formatter import _parse_file_sections
 from src.tools import DiffChunkTools
 
 HEADER = (
@@ -45,11 +46,6 @@ def budget_env(monkeypatch):
 
 
 @pytest.mark.parametrize("output_format", ["annotated", "compact"])
-@pytest.mark.xfail(
-    strict=True,
-    reason="Formatted continuations currently drop added lines in a split hunk",
-    raises=pytest.RaisesExc(AssertionError, match="missing additions"),
-)
 def test_split_hunk_preserves_additions(tools, budget_env, tmp_path, output_format):
     additions = [f"+added-{number:02}" for number in range(12)]
     body = "@@ -0,0 +1,12 @@\n" + "\n".join(additions) + "\n"
@@ -60,8 +56,44 @@ def test_split_hunk_preserves_additions(tools, budget_env, tmp_path, output_form
         tools.get_chunk(path, number, include_context=False, format=output_format)
         for number in range(1, count + 1)
     )
-    missing = [line for line in additions if line not in rendered]
-    assert not missing, f"missing additions: {missing}"
+    assert [line for line in rendered.splitlines() if "+added-" in line] == [
+        f"{number:>4} {line}" for number, line in enumerate(additions, 1)
+    ]
+
+
+@pytest.mark.parametrize("max_bytes", [80, 12_000])
+def test_continuation_positions_and_raw_content(tools, budget_env, tmp_path, max_bytes):
+    body = (
+        "@@ -10,5 +20,6 @@ first\n lead\n-a\n+b\n"
+        " mid\n---c\n+++d\n-e\n\\ No newline at end of file\n+f\n+more\n"
+        "@@ -40 +50 @@ second\n-g\n+h"
+    )
+    path = write_diff(tmp_path, "mixed.diff", body)
+    loaded = tools.load_diff(path, max_chunk_lines=8, max_chunk_bytes=max_bytes)
+    assert loaded["chunks"] == 4
+    raw = [tools.get_chunk(path, i, include_context=False) for i in range(1, 5)]
+    assert all(part.startswith(HEADER) for part in raw)
+    assert "\n".join(part.removeprefix(HEADER) for part in raw) == body
+
+    second = next(iter(tools.sessions.values())).chunks[1]
+    (section,) = _parse_file_sections(second.content, second.continuation)
+    (hunk,) = section.hunks
+    assert [(line.old_line, line.new_line) for line in hunk.lines] == [
+        (12, 22),
+        (13, None),
+        (None, 23),
+        (14, None),
+    ]
+    assert tools.get_chunk(path, 2, include_context=False, format="annotated") == (
+        "## File: 'file.txt'\n__new hunk__ | first\n  22  mid\n  23 +++d\n"
+        "__old hunk__ | first\n     mid\n    ---c\n    -e"
+    )
+    assert tools.get_chunk(path, 3, include_context=False, format="compact") == (
+        "## File: 'file.txt'\n__new hunk__ | first\n  24 +f\n  25 +more"
+    )
+    assert tools.get_chunk(path, 4, include_context=False, format="compact") == (
+        "## File: 'file.txt'\n__new hunk__ | second\n  50 +h"
+    )
 
 
 class TestByteBudget:

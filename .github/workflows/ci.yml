@@ -35,12 +35,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python: '3.10'
+            python: '3.11'
             asset: smokepod_linux_amd64
             sha256: 73575a94e8edc347b4647a81ca8e507b69ac3a3fb88e45b128a1e7c557d38813
           - os: windows-latest
-            # Locked pywin32 311 publishes Windows wheels through CPython 3.14.
-            python: '3.14'
+            python: '3.15'
             asset: smokepod_windows_amd64.exe
             sha256: a879f734c149dde905f9d3ce2c30e98c45176d8088589d9eedc5e367c72e7976
     env:
@@ -132,15 +131,14 @@ jobs:
             exit "$status"
           fi
 
-      - name: Set up latest lock-compatible Python on main
+      - name: Set up Python 3.15 on main
         if: runner.os == 'Linux' && github.event_name == 'push'
         id: latest
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
-          # Locked rpds-py 0.25.1 uses PyO3 with support through CPython 3.14.
-          python-version: '3.14'
+          python-version: '3.15'
 
-      - name: Run latest Python tests on main
+      - name: Run Python 3.15 tests on main
         if: runner.os == 'Linux' && github.event_name == 'push'
         env:
           UV_PYTHON: ${{ steps.latest.outputs.python-path }}

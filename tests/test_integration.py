@@ -306,8 +306,7 @@ class TestTokenCountIntegration:
         tools.load_diff(react_diff_file, max_chunk_lines=2000)
 
         # Access the session directly to test get_chunk_info
-        file_key = tools._get_file_key(react_diff_file)
-        session = tools.sessions[file_key]
+        (session,) = tools.sessions.values()
         info = session.get_chunk_info(1)
         assert info is not None
         assert info.token_count > 0

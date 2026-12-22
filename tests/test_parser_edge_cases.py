@@ -16,6 +16,17 @@ class TestParserEdgeCases:
         """Return DiffChunkTools instance."""
         return DiffChunkTools()
 
+    def test_section_boundaries_and_newlines(self, tools):
+        data = (
+            b"preamble\rdiff --git a/a b/a\r\n+first\r"
+            b"diff --git a/incomplete\n+next\v"
+            b"diff --git a/b b/c\n+last\n\n"
+        )
+        assert list(tools.chunker.parser.parse_sections(data)) == [
+            (["a"], "diff --git a/a b/a\n+first\ndiff --git a/incomplete\n+next\v"),
+            (["b", "c"], "diff --git a/b b/c\n+last\n"),
+        ]
+
     def test_parse_malformed_diff_file(self, tools):
         """Test parsing malformed diff content."""
         with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".diff") as f:

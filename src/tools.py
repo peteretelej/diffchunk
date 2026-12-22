@@ -6,9 +6,12 @@ import json
 import logging
 import os
 import shutil
+import stat
+import sys
 import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 from .chunker import DEFAULT_MAX_CHUNK_BYTES, DiffChunker, EmptyDiffError
 from .formatter import format_chunk
@@ -17,6 +20,37 @@ from .models import DiffSession, FormatMode, byte_size
 logger = logging.getLogger("diffchunk")
 
 DEFAULT_MAX_OUTPUT_BYTES = 19_000
+_MAX_INDEX_BYTES = 16 * 1024 * 1024
+_FileIndex = dict[str, list[str]]
+
+
+class _FileKey(NamedTuple):
+    path: str
+    digest: bytes
+
+
+@dataclass(frozen=True)
+class _LoadOptions:
+    max_chunk_bytes: int
+    max_chunk_lines: int = 1000
+    skip_trivial: bool = True
+    skip_generated: bool = True
+    include_patterns: str | None = None
+    exclude_patterns: str | None = None
+    context_lines: int | None = None
+
+
+def _index_fits(index: _FileIndex) -> bool:
+    # Counting both sides of a rename overestimates retention safely.
+    size = sys.getsizeof(index, _MAX_INDEX_BYTES + 1)
+    if size > _MAX_INDEX_BYTES:
+        return False
+    for name, parts in index.items():
+        size += sys.getsizeof(name) + sys.getsizeof(parts)
+        size += sum(map(sys.getsizeof, parts))
+        if size > _MAX_INDEX_BYTES:
+            return False
+    return True
 
 
 def _resolve_max_chunk_bytes(explicit: int | None) -> int:
@@ -133,175 +167,147 @@ def _diff_not_found_message(absolute_file_path: str) -> str:
 class DiffChunkTools:
     """MCP tools for diff chunk navigation."""
 
-    def __init__(self):
-        self.sessions: dict[str, DiffSession] = {}  # file_key -> session
+    def __init__(self) -> None:
+        self.sessions: dict[_FileKey, DiffSession] = {}
+        self._index: tuple[_FileKey, _FileIndex] | None = None
+        self._pending: dict[object, str] = {}
+        self._tmp_aliases: dict[str, set[str]] = {}
         # Sync tools dispatch on worker threads (mcp anyio.to_thread), so
         # every sessions read/iterate/mutate holds this lock.
         self._sessions_lock = threading.Lock()
         self.chunker = DiffChunker()
 
-    def _canonical_path(self, absolute_file_path: str) -> str:
-        """Canonicalize a path without requiring the file to exist.
-
-        Git Bash /tmp requests map to their Windows location so the key
-        stays stable across resolution changes.
-        """
-        canonical_path = os.path.realpath(os.path.expanduser(absolute_file_path))
-        if not os.path.exists(canonical_path):
+    def _canonical_path(self, absolute_file_path: str) -> tuple[str, str | None]:
+        """Return the real path and any Git Bash alias used to reach it."""
+        path = os.path.realpath(os.path.expanduser(absolute_file_path))
+        if not os.path.exists(path):
             mapped = _map_windows_tmp_path(absolute_file_path)
             if mapped is not None:
-                canonical_path = os.path.realpath(mapped)
-        return canonical_path
+                return os.path.realpath(mapped), os.path.normpath(absolute_file_path)
+        return path, None
 
-    def _get_file_key(self, absolute_file_path: str) -> str:
-        """Generate unique key from canonical path + content hash."""
-        canonical_path = self._canonical_path(absolute_file_path)
-
-        # Read file content and compute hash
+    def _read_bytes(self, path: str, requested: str) -> bytes:
         try:
-            with open(canonical_path, "rb") as f:
-                content_hash = hashlib.sha256(f.read()).hexdigest()[:16]  # Short hash
+            with open(path, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    raise ValueError(f"Path is not a file: {path}")
+                return f.read()
         except OSError as e:
-            if not os.path.exists(canonical_path) and _is_windows_tmp_request(
-                absolute_file_path
-            ):
-                raise ValueError(_diff_not_found_message(absolute_file_path))
-            raise ValueError(f"Cannot access file {absolute_file_path}: {e}")
+            if not os.path.exists(path) and _is_windows_tmp_request(requested):
+                raise ValueError(_diff_not_found_message(requested))
+            raise ValueError(f"Cannot access file {requested}: {e}")
 
-        return f"{canonical_path}#{content_hash}"
-
-    def _get_session(self, absolute_file_path: str) -> DiffSession:
-        """Resolve a loaded session, reloading once on a cache miss.
-
-        Single reload-on-miss implementation for the package: tools resolve
-        sessions through this accessor instead of direct sessions indexing.
-        """
-        key = self._get_file_key(absolute_file_path)
-        with self._sessions_lock:
-            session = self.sessions.get(key)
-        if session is None:
-            self._load_diff_internal(absolute_file_path)
-            key = self._get_file_key(absolute_file_path)  # Refresh after load
-            with self._sessions_lock:
-                session = self.sessions.get(key)
-        if session is None:
-            raise ValueError(
-                f"No diff session available for {absolute_file_path} after reload"
-            )
-        return session
-
-    def _load_diff_internal(
+    def _get_session(
         self,
         absolute_file_path: str,
-        max_chunk_lines: int = 1000,
-        skip_trivial: bool = True,
-        skip_generated: bool = True,
-        include_patterns: str | None = None,
-        exclude_patterns: str | None = None,
-        context_lines: int | None = None,
-        max_chunk_bytes: int | None = None,
-    ) -> DiffSession:
-        """Internal method to load and parse a diff file."""
-        # Validate inputs
-        if (
-            not absolute_file_path
-            or not isinstance(absolute_file_path, str)
-            or not absolute_file_path.strip()
-        ):
-            raise ValueError("absolute_file_path must be a non-empty string")
-
-        if not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
-            raise ValueError("max_chunk_lines must be a positive integer")
-
-        resolved_max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
-
-        if context_lines is not None and (
-            not isinstance(context_lines, int) or context_lines < 0
-        ):
-            raise ValueError("context_lines must be a non-negative integer or None")
-
-        # Canonicalize path
-        resolved_file_path = os.path.realpath(os.path.expanduser(absolute_file_path))
-
-        # Validate file exists and is readable
-        if os.path.exists(resolved_file_path) and not os.path.isfile(
-            resolved_file_path
-        ):
-            raise ValueError(f"Path is not a file: {resolved_file_path}")
-
-        if not os.path.exists(resolved_file_path):
-            mapped = _map_windows_tmp_path(absolute_file_path)
-            if mapped is not None:
-                resolved_file_path = os.path.realpath(mapped)
-                logger.info(
-                    "Mapped Git Bash /tmp path %s to Windows path %s",
-                    absolute_file_path,
-                    resolved_file_path,
-                )
-            else:
+        *,
+        options: _LoadOptions | None = None,
+        with_files: bool = False,
+    ) -> tuple[DiffSession, _FileIndex]:
+        """Resolve the filtered view and any requested originals from one read."""
+        path, alias = self._canonical_path(absolute_file_path)
+        explicit_load = options is not None
+        if explicit_load:
+            if not os.path.exists(path):
                 raise ValueError(_diff_not_found_message(absolute_file_path))
+            if not os.path.isfile(path):
+                raise ValueError(f"Path is not a file: {path}")
+            if not os.access(path, os.R_OK):
+                raise ValueError(f"Cannot read file: {path}")
 
-        if not os.access(resolved_file_path, os.R_OK):
-            raise ValueError(f"Cannot read file: {resolved_file_path}")
+        # Unload cancels publication without holding the registry lock during I/O.
+        ticket = object()
+        with self._sessions_lock:
+            self._pending[ticket] = path
+            if alias is not None:
+                self._tmp_aliases.setdefault(path, set()).add(alias)
+        try:
+            data = self._read_bytes(path, absolute_file_path)
+            key = _FileKey(path, hashlib.sha256(data).digest())
+            with self._sessions_lock:
+                session = None if explicit_load else self.sessions.get(key)
+                if session is not None:
+                    if not with_files or session.empty_reason is not None:
+                        return session, {}
+                    if self._index is not None and self._index[0] == key:
+                        return session, self._index[1]
 
-        # Parse patterns
-        include_list = None
-        exclude_list = None
+            try:
+                sections = list(self.chunker.parser.parse_sections(data))
+            except ValueError as e:
+                raise ValueError(f"Failed to parse diff: {e}") from e
+            if session is None:
+                if options is None:
+                    options = _LoadOptions(_resolve_max_chunk_bytes(None))
+                if alias is not None:
+                    logger.info("Mapped Git Bash /tmp path %s", absolute_file_path)
+                session = self._chunk_sections(path, sections, options)
 
-        if include_patterns:
-            include_list = [p.strip() for p in include_patterns.split(",") if p.strip()]
+            index: _FileIndex = {}
+            cacheable = session.empty_reason is None and len(data) <= _MAX_INDEX_BYTES
+            if with_files or cacheable:
+                for files, content in sections:
+                    for name in files:
+                        index.setdefault(name, []).append(content)
+            cacheable = cacheable and _index_fits(index)
 
-        if exclude_patterns:
-            exclude_list = [p.strip() for p in exclude_patterns.split(",") if p.strip()]
+            with self._sessions_lock:
+                if ticket not in self._pending:
+                    raise ValueError(
+                        f"No diff session available for {absolute_file_path} after reload"
+                    )
+                if explicit_load:
+                    self.sessions[key] = session
+                else:
+                    session = self.sessions.setdefault(key, session)
+                self._index = (key, index) if cacheable else None
+            return session, index
+        finally:
+            with self._sessions_lock:
+                self._pending.pop(ticket, None)
+                if (
+                    alias is not None
+                    and path not in self._pending.values()
+                    and not any(key.path == path for key in self.sessions)
+                ):
+                    self._tmp_aliases.pop(path, None)
 
-        # Create new session
+    def _chunk_sections(
+        self,
+        resolved_file_path: str,
+        sections: list[tuple[list[str], str]],
+        options: _LoadOptions,
+    ) -> DiffSession:
+        def patterns(value: str | None) -> list[str] | None:
+            return [p.strip() for p in value.split(",") if p.strip()] if value else None
+
         session = DiffSession(resolved_file_path)
-
-        # Chunk the diff
         start = time.monotonic()
-        empty_reason: str | None = None
         try:
             self.chunker.chunk_diff(
                 session,
-                max_chunk_lines=max_chunk_lines,
-                skip_trivial=skip_trivial,
-                skip_generated=skip_generated,
-                include_patterns=include_list,
-                exclude_patterns=exclude_list,
-                context_lines=context_lines,
-                max_chunk_bytes=resolved_max_chunk_bytes,
+                sections,
+                max_chunk_lines=options.max_chunk_lines,
+                skip_trivial=options.skip_trivial,
+                skip_generated=options.skip_generated,
+                include_patterns=patterns(options.include_patterns),
+                exclude_patterns=patterns(options.exclude_patterns),
+                context_lines=options.context_lines,
+                max_chunk_bytes=options.max_chunk_bytes,
             )
         except EmptyDiffError as e:
-            empty_reason = e.reason
-        elapsed = time.monotonic() - start
+            session.empty_reason = e.reason
 
-        if empty_reason is not None:
-            logger.info(
-                "Loading diff: %s (max_chunk_lines=%d, max_chunk_bytes=%d) - empty (%s) in %.2fs",
-                os.path.basename(resolved_file_path),
-                max_chunk_lines,
-                resolved_max_chunk_bytes,
-                empty_reason,
-                elapsed,
-            )
-        else:
-            logger.info(
-                "Loading diff: %s (max_chunk_lines=%d, max_chunk_bytes=%d) - %d chunks, %d files in %.2fs",
-                os.path.basename(resolved_file_path),
-                max_chunk_lines,
-                resolved_max_chunk_bytes,
-                session.stats.chunks_count,
-                session.stats.total_files,
-                elapsed,
-            )
+        logger.info(
+            "Loading diff: %s (max_chunk_lines=%d, max_chunk_bytes=%d) - %d chunks, %d files in %.2fs",
+            os.path.basename(resolved_file_path),
+            options.max_chunk_lines,
+            options.max_chunk_bytes,
+            session.stats.chunks_count,
+            session.stats.total_files,
+            time.monotonic() - start,
+        )
         logger.debug("Full diff path: %s", resolved_file_path)
-
-        # Store session (empty diffs store an empty session successfully)
-        session.empty_reason = empty_reason
-        file_key = self._get_file_key(absolute_file_path)
-        with self._sessions_lock:
-            self.sessions[file_key] = session
-
         return session
 
     def load_diff(
@@ -316,8 +322,25 @@ class DiffChunkTools:
         max_chunk_bytes: int | None = None,
     ) -> dict[str, Any]:
         """Load and parse a diff file into chunks."""
-        session = self._load_diff_internal(
-            absolute_file_path=absolute_file_path,
+        # Validate inputs
+        if (
+            not absolute_file_path
+            or not isinstance(absolute_file_path, str)
+            or not absolute_file_path.strip()
+        ):
+            raise ValueError("absolute_file_path must be a non-empty string")
+
+        if not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
+            raise ValueError("max_chunk_lines must be a positive integer")
+
+        max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
+
+        if context_lines is not None and (
+            not isinstance(context_lines, int) or context_lines < 0
+        ):
+            raise ValueError("context_lines must be a non-negative integer or None")
+
+        options = _LoadOptions(
             max_chunk_lines=max_chunk_lines,
             skip_trivial=skip_trivial,
             skip_generated=skip_generated,
@@ -327,7 +350,7 @@ class DiffChunkTools:
             max_chunk_bytes=max_chunk_bytes,
         )
 
-        # Return overview
+        session, _ = self._get_session(absolute_file_path, options=options)
         result = {
             "chunks": session.stats.chunks_count,
             "files": session.stats.total_files,
@@ -342,7 +365,7 @@ class DiffChunkTools:
 
     def list_chunks(self, absolute_file_path: str) -> dict[str, Any]:
         """List all chunks with their metadata."""
-        session = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path)
 
         if session.empty_reason is not None:
             return {
@@ -383,7 +406,7 @@ class DiffChunkTools:
         format: str = "raw",
     ) -> str:
         """Get the content of a specific chunk."""
-        session = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path)
 
         if session.empty_reason is not None:
             raise ValueError(
@@ -408,7 +431,7 @@ class DiffChunkTools:
 
         content = chunk.content
         if mode != FormatMode.RAW:
-            content = format_chunk(content, mode, chunk.files)
+            content = format_chunk(content, mode, chunk.files, chunk.continuation)
 
         if include_context:
             header = f"=== Chunk {chunk.number} of {len(session.chunks)} ===\n"
@@ -423,7 +446,7 @@ class DiffChunkTools:
 
     def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> list[int]:
         """Find chunks containing files matching the given pattern."""
-        session = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path)
 
         if not isinstance(pattern, str) or not pattern.strip():
             raise ValueError(
@@ -436,7 +459,7 @@ class DiffChunkTools:
 
     def get_file_diff(self, absolute_file_path: str, file_path: str) -> str:
         """Extract the diff for a single file from a loaded diff."""
-        session = self._get_session(absolute_file_path)
+        session, sections = self._get_session(absolute_file_path, with_files=True)
 
         if session.empty_reason is not None:
             raise ValueError(
@@ -475,12 +498,7 @@ class DiffChunkTools:
 
         target_file = matches[0]
 
-        # Re-parse the diff file and extract only the target file's content
-        parts = []
-        for files, content in self.chunker.parser.parse_diff_file(session.file_path):
-            if target_file in files:
-                parts.append(content)
-
+        parts = sections.get(target_file)
         if not parts:
             raise ValueError(f"File '{target_file}' not found in diff content")
 
@@ -504,7 +522,7 @@ class DiffChunkTools:
         if not isinstance(max_bytes, int) or max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
 
-        session = self._get_session(absolute_file_path)
+        session, sections = self._get_session(absolute_file_path, with_files=True)
 
         if session.empty_reason is not None:
             return {
@@ -517,15 +535,7 @@ class DiffChunkTools:
                 "reason": session.empty_reason,
             }
 
-        # One parse pass over the diff file serves every requested path;
-        # sections are indexed under every name they carry so a rename's
-        # a-side path resolves to the same content get_file_diff returns
-        sections: dict[str, list[str]] = {}
-        for files, content in self.chunker.parser.parse_diff_file(session.file_path):
-            for name in files:
-                sections.setdefault(name, []).append(content)
-
-        all_files = list(sections.keys())
+        all_files = list(sections)
         resolved: list[str] = []
         not_found: list[str] = []
         entry_index: dict[str, int] = {}
@@ -605,16 +615,25 @@ class DiffChunkTools:
     def unload_diff(self, absolute_file_path: str) -> dict[str, Any]:
         """Remove a loaded session; a never-loaded path is a no-op success.
 
-        Evicts every session whose key's path portion (before the final
-        '#') matches the path's canonical form, so a diff file that
-        changed since load (stale content-hash key) is unloaded, and a
-        deleted file is evicted honestly on POSIX instead of missed.
+        Evict every version of the canonical path, including deleted files.
         """
-        canonical_path = self._canonical_path(absolute_file_path)
+        canonical_path, _ = self._canonical_path(absolute_file_path)
         with self._sessions_lock:
-            stale_keys = [
-                key for key in self.sessions if key.rpartition("#")[0] == canonical_path
-            ]
+            paths = {canonical_path}
+            if _is_windows_tmp_request(absolute_file_path):
+                # A native file can now shadow a previously mapped Git Bash path.
+                alias = os.path.normpath(absolute_file_path)
+                paths.update(
+                    path for path, names in self._tmp_aliases.items() if alias in names
+                )
+            for path in paths:
+                self._tmp_aliases.pop(path, None)
+            for ticket, path in list(self._pending.items()):
+                if path in paths:
+                    del self._pending[ticket]
+            if self._index is not None and self._index[0].path in paths:
+                self._index = None
+            stale_keys = [key for key in self.sessions if key.path in paths]
             for key in stale_keys:
                 del self.sessions[key]
             remaining_sessions = len(self.sessions)

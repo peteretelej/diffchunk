@@ -64,6 +64,21 @@
         },
         {
           "call": "load_diff",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"include_patterns":"a.py","max_chunk_lines":6},
+          "expect": {"match":{"/content/0/text":"\"chunks\"\\s*:\\s*2\\s*[,}]"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":2,"include_context":false,"format":"raw"},
+          "expect": {"values":{"/content/0/text":"diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n+after\n tail"}}
+        },
+        {
+          "call": "get_chunk",
+          "arguments": {"absolute_file_path":{"path":"changes.diff"},"chunk_number":2,"include_context":false,"format":"compact"},
+          "expect": {"values":{"/content/0/text":"## File: 'a.py'\n__new hunk__ | title\n   2 +after\n   3  tail"}}
+        },
+        {
+          "call": "load_diff",
           "arguments": {"absolute_file_path":{"path":"changes.diff"},"include_patterns":"*.rs"},
           "expect": {"match":{"/content/0/text":"\"files_excluded\"\\s*:\\s*3\\s*[,}]"}},
           "capture": {
