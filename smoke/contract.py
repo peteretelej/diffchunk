@@ -66,6 +66,9 @@ rename to new.py
 
 def check_cli(launcher, directory):
     env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
     env.pop("DIFFCHUNK_MAX_CHUNK_BYTES", None)
     env.pop("DIFFCHUNK_MAX_OUTPUT_BYTES", None)
 
@@ -317,7 +320,9 @@ async def check_resources(session, directory):
 
 async def main(launcher):
     with TemporaryDirectory() as directory:
-        server = StdioServerParameters(command=launcher, cwd=directory)
+        server = StdioServerParameters(
+            command=launcher, cwd=directory, env={"PYTHONNOUSERSITE": "1"}
+        )
         async with (
             stdio_client(server) as (reader, writer),
             ClientSession(reader, writer, read_timeout_seconds=30) as session,

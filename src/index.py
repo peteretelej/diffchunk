@@ -153,12 +153,17 @@ def _section(value: Any, ordinal: int) -> SectionFacts:
         raise ValueError("Invalid rename or copy in saved comparison")
     if type(record["binary"]) is not bool:
         raise ValueError("Invalid binary flag in saved comparison")
-    unsupported = "160000" in modes
-    if unsupported != (kind == "unsupported"):
-        raise ValueError("Invalid unsupported section in saved comparison")
-    reason = (
-        "unsupported_gitlink" if unsupported else "binary" if record["binary"] else None
-    )
+    reason: str | None
+    if "160000" in modes:
+        if kind != "unsupported":
+            raise ValueError("Invalid gitlink section in saved comparison")
+        reason = "unsupported_gitlink"
+    elif kind == "unsupported":
+        if None not in paths or not any(modes) or record["binary"]:
+            raise ValueError("Invalid unsupported section in saved comparison")
+        reason = "unconfirmed_empty_file"
+    else:
+        reason = "binary" if record["binary"] else None
     status: Literal["available", "unavailable"] = (
         "unavailable" if reason else "available"
     )

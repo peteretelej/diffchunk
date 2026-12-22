@@ -134,6 +134,8 @@ For each edit, use the old path and old revision for its old range, and the new 
 
 `scope` reports the total `sections`, unsupported `omissions` and `complete` status across the supplied patch. A binary section remains in scope even when text coordinates are unavailable. Unsupported Git commit-pointer changes remain in the inventory and report omissions by section ID and reason. `totals` gives matched sections and requested and missing counts for the normalized selectors. The `missing_paths`, `missing_section_ids` and `omissions` arrays carry the actual outcomes once across the page sequence. Scope completeness only describes the supplied bytes.
 
+Generate a complete patch with `git diff --full-index` and avoid `-D` (`--irreversible-delete`), which omits deletion bodies. A header-only addition or deletion can also occur when a patch is cut off before its file markers. Diffchunk reports zero edits for such a section only when the full Git object IDs identify an empty file and an absent side. Abbreviated or missing IDs leave the section in the inventory as `unsupported` with reason `unconfirmed_empty_file` and count as an omission. A reader cannot detect lost content when a producer emits bytes identical to a complete patch.
+
 `--max-bytes N` is a positive limit on the complete emitted UTF-8 response, including the envelope, final newline and continuation token (default 20000). It also applies to indented JSON with `--text`. If `delivery_complete` is false, pass the returned `continuation` to a new invocation with the same patch bytes, provenance, effective extraction settings, normalized selectors, budget and output mode. A detail section can span pages at whole edit blocks. Join its fragments by `id` and `edit_offset`. The last page sets `delivery_complete` to true and `continuation` to null, even if source scope is incomplete. The token is versioned and checked for corruption and query changes. It is intended for local continuation and is unauthenticated.
 
 Invalid selectors, uncertain encoding, malformed comparison sections, invalid continuation or a budget too small for the next complete unit produce an operation error on stderr. Increase the budget and restart the lookup if a page cannot fit. The comparison reader is stricter than the live navigation parser to avoid guessing source coordinates.
@@ -168,7 +170,7 @@ The saved file contains only metadata, caller-supplied provenance and source fac
    ```sh
    old=$(git merge-base main HEAD)
    new=$(git rev-parse HEAD)
-   git diff --no-ext-diff --no-textconv --find-renames "$old" "$new" > changes.diff
+   git diff --full-index --no-ext-diff --no-textconv --find-renames "$old" "$new" > changes.diff
    diffchunk-mcp cli index --patch changes.diff --out comparison.json \
      --repository example/project --old-revision "$old" --new-revision "$new"
    ```

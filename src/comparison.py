@@ -131,10 +131,13 @@ def _marker_path(raw: str, prefix: str, git: bool) -> str | None:
 
 def _pairs(raw: str, separator: str) -> set[tuple[str | None, str | None]]:
     candidates: set[tuple[str | None, str | None]] = set()
-    for match in re.finditer(re.escape(separator), raw):
+    start = 0
+    while (split := raw.find(separator, start)) != -1:
+        # A filename ending in " and" can share a space with the separator.
+        start = split + 1
         try:
-            old = _side_path(raw[: match.start()], "a/", True)
-            new = _side_path(raw[match.end() :], "b/", True)
+            old = _side_path(raw[:split], "a/", True)
+            new = _side_path(raw[split + len(separator) :], "b/", True)
         except ValueError:
             continue
         candidates.add((old, new))
@@ -208,12 +211,25 @@ def _hunk(
     if i < len(lines) and lines[i] == _NO_NEWLINE and previous_body:
         i += 1
     finish_block()
+    if not blocks:
+        raise ValueError("Text hunk has no additions or deletions")
     return i, blocks, starts, ends
 
 
 _MODE = re.compile(r"(old mode|new mode|new file mode|deleted file mode) ([0-7]{6})")
-_INDEX = re.compile(r"index [^ .]+\.\.[^ .]+(?: ([0-7]{6}))?")
+_INDEX = re.compile(r"index ([^ .]+)\.\.([^ .]+)(?: ([0-7]{6}))?")
 _SIMILARITY = re.compile(r"(similarity|dissimilarity) index ([0-9]{1,2}|100)%")
+
+
+def _identifies_empty_file(labels: tuple[str, str] | None, added: bool) -> bool:
+    if labels is None:
+        return False
+    absent, present = labels if added else labels[::-1]
+    # Only the full Git empty-blob IDs distinguish an empty file from a missing body.
+    return present in (
+        "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+        "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
+    ) and absent == "0" * len(present)
 
 
 def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]:
@@ -229,7 +245,7 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
     modes: dict[str, str] = {}
     extended: dict[str, str] = {}
     index_mode: str | None = None
-    seen_index = False
+    index_labels: tuple[str, str] | None = None
     similarity: int | None = None
     markers: tuple[str | None, str | None] | None = None
     binary_paths: set[tuple[str | None, str | None]] = set()
@@ -281,10 +297,10 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
                 raise ValueError("Repeated Git mode")
             modes[mode[1]] = mode[2]
         elif index:
-            if seen_index:
+            if index_labels is not None:
                 raise ValueError("Repeated Git index metadata")
-            seen_index = True
-            index_mode = index[1]
+            index_labels = index[1], index[2]
+            index_mode = index[3]
         elif similarity_match:
             if similarity is not None:
                 raise ValueError("Repeated Git similarity metadata")
@@ -403,6 +419,12 @@ def _section(lines: list[str], i: int, ordinal: int) -> tuple[int, SectionFacts]
             raise ValueError("Text section has file markers but no hunks")
         if similarity is not None and similarity < 100 and not edits:
             raise ValueError("Git similarity metadata indicates missing edits")
+        if (
+            (added or deleted)
+            and not edits
+            and not _identifies_empty_file(index_labels, added)
+        ):
+            kind, reason = "unsupported", "unconfirmed_empty_file"
     return i, SectionFacts(
         ordinal,
         kind,

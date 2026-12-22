@@ -46,6 +46,82 @@ def patch(tmp_path):
     return path
 
 
+def test_literal_relative_tilde_and_home_are_distinct(tmp_path, monkeypatch, invoke):
+    home = tmp_path / "home"
+    local = tmp_path / "~"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    for directory, name in [(home, "home"), (local, "local")]:
+        directory.mkdir()
+        (directory / "p").write_bytes(section(name).encode())
+
+    for prefix, name in [("~/", "home"), ("./~/", "local")]:
+        path, dest = prefix + "p", prefix + "s"
+        direct = invoke("lookup", "--patch", path, "--inventory")
+        assert direct["sections"][0]["new_path"] == name
+        receipt = invoke("index", "--patch", path, "--out", dest)
+        assert receipt["snapshot_id"] == direct["snapshot_id"]
+        info = invoke("info", "--file", dest, "--verify-patch", path)
+        assert info["patch_verified"] and info["snapshot_id"] == direct["snapshot_id"]
+        assert (
+            invoke("lookup", "--file", dest, "--verify-patch", path, "--inventory")
+            == direct
+        )
+    invoke("info", "--file", "./~/s", "--verify-patch", "~/p", error="Patch digest")
+
+
+def test_omitted_deletion_body_preserves_inventory(tmp_path, invoke):
+    patch = tmp_path / "irreversible.diff"
+    patch.write_bytes(
+        (
+            section("one")
+            + "diff --git a/gone b/gone\ndeleted file mode 100644\nindex 3be1f41..0000000\n"
+            + section("three")
+        ).encode()
+    )
+    dest = tmp_path / "comparison.json"
+    receipt = invoke("index", "--patch", patch, "--out", dest)
+    assert receipt["counts"] == {"sections": 3, "edit_blocks": 2, "omissions": 1}
+    info = invoke("info", "--file", dest)
+    assert info["omissions_by_reason"] == {"unconfirmed_empty_file": 1}
+    for source in [("--patch", patch), ("--file", dest)]:
+        result = invoke("lookup", *source, "--path", "gone")
+        assert result["scope"] == {"sections": 3, "omissions": 1, "complete": False}
+        assert result["omissions"] == [
+            {"section_id": 2, "reason": "unconfirmed_empty_file"}
+        ]
+        (gone,) = result["sections"]
+        assert (gone["id"], gone["old_path"], gone["new_path"]) == (2, "gone", None)
+        assert gone["coordinate_status"] == "unavailable" and gone["edits"] is None
+
+
+def test_overlapping_binary_path_separator(tmp_path, invoke):
+    patch = tmp_path / "binary.diff"
+    patch.write_bytes(
+        (
+            section("one")
+            + "diff --git a/x and b/x and\nBinary files a/x and and b/x and differ\n"
+            + section("three")
+        ).encode()
+    )
+    dest = tmp_path / "comparison.json"
+    invoke("index", "--patch", patch, "--out", dest)
+    for source in [("--patch", patch), ("--file", dest)]:
+        result = invoke(
+            "lookup", *source, "--path", "one", "--path", "x and", "--path", "three"
+        )
+        assert result["scope"] == {"sections": 3, "omissions": 0, "complete": True}
+        one, binary, three = result["sections"]
+        assert one["edits"] == three["edits"] and one["edits"]
+        assert binary["id"] == 2 and binary["old_path"] == binary["new_path"] == "x and"
+        assert (
+            binary["binary"]
+            and binary["reason"] == "binary"
+            and binary["edits"] is None
+        )
+
+
 def test_discovery_and_private_receipt(patch, tmp_path, invoke):
     info = invoke("info")
     assert {"index", "info", "lookup"} <= set(info["operations"])

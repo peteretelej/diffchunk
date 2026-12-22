@@ -8,7 +8,6 @@ import stat
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
-from pathlib import Path
 from typing import Any
 
 from .comparison import ComparisonFacts, SectionFacts, extract_comparison
@@ -110,7 +109,7 @@ def read_local_bytes(path: str) -> bytes:
         raise ValueError("File path must be non-empty")
     # Nonblocking open allows rejecting a named pipe without waiting for a writer.
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
-    with os.fdopen(os.open(Path(path).expanduser(), flags), "rb") as file:
+    with os.fdopen(os.open(os.path.expanduser(path), flags), "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("Expected a regular local file")
         return file.read()

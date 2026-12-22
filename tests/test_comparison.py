@@ -78,10 +78,11 @@ def test_plain_unified_pairs_and_timestamps():
 
 
 def test_metadata_and_unfiltered_inventory():
+    empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
     text = (
         "diff --git a/mode b/mode\nold mode 100644\nnew mode 100755\n"
-        "diff --git a/empty b/empty\nnew file mode 100644\nindex 000..aaa\n"
-        "diff --git a/gone b/gone\ndeleted file mode 100755\nindex aaa..000\n"
+        f"diff --git a/empty b/empty\nnew file mode 100644\nindex {'0' * 40}..{empty_blob}\n"
+        f"diff --git a/gone b/gone\ndeleted file mode 100755\nindex {empty_blob}..{'0' * 40}\n"
         "diff --git a/orig b/target\nsimilarity index 100%\ncopy from orig\ncopy to target\n"
         "diff --git a/r b/s\nsimilarity index 100%\nrename from r\nrename to s\n"
         "diff --git a/pic b/pic\nBinary files a/pic and b/pic differ\n"
@@ -125,6 +126,35 @@ def test_metadata_and_unfiltered_inventory():
     assert sections[8].edits == [block(1, 1)]
     assert sections[9].edits == sections[10].edits == [block(1, 1, 1, 1)]
     assert extract(text).omissions == 0
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "new file mode 100644\nindex 000..aaa\n",
+        "deleted file mode 100755\nindex aaa..000\n",
+        "new file mode 100644\n",
+        "deleted file mode 100755\n",
+        "deleted file mode 100644\nindex e69de29..0000000\n",
+        f"new file mode 100644\nindex {'0' * 40}..3be1f41f05ae639a9d8b07acdf4489c52594bbed\n",
+    ],
+)
+def test_bodyless_add_delete_needs_evidence_of_empty_file(metadata):
+    facts = extract("diff --git a/x b/x\n" + metadata)
+    (record,) = facts.sections
+    assert facts.omissions == 1 and record.kind == "unsupported"
+    assert record.coordinate_status == "unavailable" and record.edits is None
+    assert record.reason == "unconfirmed_empty_file"
+
+
+def test_empty_file_in_sha256_repository():
+    empty_blob = "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+    facts = extract(
+        "diff --git a/gone b/gone\ndeleted file mode 100644\n"
+        f"index {empty_blob}..{'0' * 64}\n"
+    )
+    (gone,) = facts.sections
+    assert gone.kind == "delete" and gone.edits == [] and facts.omissions == 0
 
 
 def test_unsupported_section_between_valid_sections():
@@ -316,6 +346,9 @@ def test_latin1_fixture_and_empty():
         "diff --cc a/x\n@@@ -1 -1 +1 @@@\n",
         "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n+b\n",
         patch("x", "@@ -1 +1 @@\n-a\n+b\n+extra\n"),
+        patch("x", "@@ -0,0 +0,0 @@\n"),
+        patch("x", "@@ -1 +1 @@\n unchanged\n"),
+        patch("x", "@@ -1 +1 @@\n-old\n+new\n@@ -5 +5 @@\n unchanged\n"),
         patch("x", "@@ -0 +1 @@\n-a\n+b\n"),
         "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -5,0 +1 @@\n+b\n",
         "diff --git a/x b/x\nold mode 100644\nnew mode 100755\nindex old..new 100644\n",
