@@ -21,6 +21,8 @@ logger = logging.getLogger("diffchunk")
 
 DEFAULT_MAX_OUTPUT_BYTES = 19_000
 _MAX_INDEX_BYTES = 16 * 1024 * 1024
+# Recognize caller paths without choosing a directory for temporary files.
+_GIT_BASH_TMP_PREFIX = "/tmp/"  # nosec B108
 _FileIndex = dict[str, list[str]]
 
 
@@ -148,7 +150,9 @@ def _on_windows() -> bool:
 
 def _is_windows_tmp_request(absolute_file_path: str) -> bool:
     """True for POSIX-absolute /tmp requests on Windows (the Git Bash pattern)."""
-    return _on_windows() and absolute_file_path.replace("\\", "/").startswith("/tmp/")
+    return _on_windows() and absolute_file_path.replace("\\", "/").startswith(
+        _GIT_BASH_TMP_PREFIX
+    )
 
 
 def _map_windows_tmp_path(absolute_file_path: str) -> str | None:
@@ -163,7 +167,7 @@ def _map_windows_tmp_path(absolute_file_path: str) -> str | None:
     """
     if not _is_windows_tmp_request(absolute_file_path):
         return None
-    remainder = absolute_file_path[len("/tmp/") :]
+    remainder = absolute_file_path[len(_GIT_BASH_TMP_PREFIX) :]
     roots: list[str] = []
     for env_name in ("TEMP", "TMP"):
         value = os.environ.get(env_name)
@@ -392,7 +396,8 @@ class DiffChunkTools:
         if session.empty_reason is not None:
             return {
                 "chunks": [],
-                "total_token_count": 0,
+                # This counts text tokens.
+                "total_token_count": 0,  # nosec B105
                 "empty": True,
                 "reason": session.empty_reason,
             }

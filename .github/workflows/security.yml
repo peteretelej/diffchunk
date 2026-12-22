@@ -24,19 +24,15 @@ jobs:
       with:
         python-version: "3.11"
 
-    - name: Install dependencies
-      run: uv sync --dev
-
     - name: Run security audit
       run: |
-        uv add --dev safety
-        uv run safety check
+        uv export --locked --no-emit-project --no-hashes --output-file "$RUNNER_TEMP/requirements.txt"
+        uvx --isolated safety check -r "$RUNNER_TEMP/requirements.txt"
 
     - name: Run Bandit security linter
       run: |
-        uv add --dev bandit
-        uv run bandit -r src/ -f json -o bandit-report.json || true
-        uv run bandit -r src/
+        set -o pipefail
+        uvx --isolated bandit -r src/ -f json | tee bandit-report.json
 
     - name: Upload Bandit results
       uses: actions/upload-artifact@v4
