@@ -35,7 +35,7 @@ Add to your MCP client configuration:
   "mcpServers": {
     "diffchunk": {
       "command": "uvx",
-      "args": ["--python", ">=3.11", "--from", "diffchunk", "diffchunk-mcp"]
+      "args": ["--from", "diffchunk", "diffchunk-mcp"]
     }
   }
 }
@@ -47,7 +47,7 @@ Add to your MCP client configuration:
 
 ```bash
 # Install with uv (adds diffchunk-mcp to PATH)
-uv tool install --python ">=3.11" diffchunk
+uv tool install diffchunk
 
 # Or install with pip
 pip install diffchunk
