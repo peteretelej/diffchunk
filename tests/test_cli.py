@@ -175,6 +175,35 @@ def test_budgets_and_relative_path(patch, monkeypatch):
     ) == DiffChunkTools().get_file_diff(str(ROOT / relative), "file*.txt")
 
 
+def test_relative_patch_uses_native_path_resolution(
+    tmp_path, monkeypatch, capsysbinary
+):
+    from src.cli import main
+
+    target = tmp_path / "target"
+    (target / "child").mkdir(parents=True)
+    for directory, name in [(tmp_path, "decoy.txt"), (target, "actual.txt")]:
+        (directory / "changes.diff").write_text(
+            f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n"
+            "@@ -1 +1 @@\n-old\n+new\n",
+            encoding="utf-8",
+        )
+
+    if sys.platform == "win32":
+        absolute = target / "changes.diff"
+        relative = f"{tmp_path.drive}target/changes.diff"
+    else:
+        (tmp_path / "link").symlink_to(target / "child", target_is_directory=True)
+        relative = "link/../changes.diff"
+        absolute = tmp_path / relative
+
+    monkeypatch.chdir(tmp_path)
+    for path in [str(absolute), relative]:
+        assert main(["list", "--patch", path]) == 0
+        response = json.loads(capsysbinary.readouterr().out)
+        assert response["result"]["chunks"][0]["files"] == ["actual.txt"]
+
+
 def test_single_snapshot_on_non_summary_operation(patch, monkeypatch, capsysbinary):
     from src.cli import main
 

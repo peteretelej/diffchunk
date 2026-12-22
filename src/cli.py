@@ -104,10 +104,6 @@ def _live_result(args: argparse.Namespace) -> Any:
     if not args.patch.strip():
         raise ValueError("absolute_file_path must be a non-empty string")
     patch = os.path.expanduser(args.patch)
-    if not os.path.isabs(patch) and not (
-        os.name == "nt" and patch.startswith(("/", "\\"))
-    ):
-        patch = os.path.abspath(patch)
 
     load_args = {
         key: value
