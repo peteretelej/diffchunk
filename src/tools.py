@@ -73,6 +73,36 @@ def _resolve_max_chunk_bytes(explicit: int | None) -> int:
     return DEFAULT_MAX_CHUNK_BYTES
 
 
+def resolve_load_options(
+    max_chunk_lines: int = 1000,
+    skip_trivial: bool = True,
+    skip_generated: bool = True,
+    include_patterns: str | None = None,
+    exclude_patterns: str | None = None,
+    context_lines: int | None = None,
+    max_chunk_bytes: int | None = None,
+) -> _LoadOptions:
+    if not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
+        raise ValueError("max_chunk_lines must be a positive integer")
+
+    max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
+
+    if context_lines is not None and (
+        not isinstance(context_lines, int) or context_lines < 0
+    ):
+        raise ValueError("context_lines must be a non-negative integer or None")
+
+    return _LoadOptions(
+        max_chunk_lines=max_chunk_lines,
+        skip_trivial=skip_trivial,
+        skip_generated=skip_generated,
+        include_patterns=include_patterns,
+        exclude_patterns=exclude_patterns,
+        context_lines=context_lines,
+        max_chunk_bytes=max_chunk_bytes,
+    )
+
+
 def _resolve_max_output_bytes() -> int:
     """Resolve the get_chunk output guard limit: env var > default."""
     env_value = os.environ.get("DIFFCHUNK_MAX_OUTPUT_BYTES")
@@ -330,17 +360,7 @@ class DiffChunkTools:
         ):
             raise ValueError("absolute_file_path must be a non-empty string")
 
-        if not isinstance(max_chunk_lines, int) or max_chunk_lines <= 0:
-            raise ValueError("max_chunk_lines must be a positive integer")
-
-        max_chunk_bytes = _resolve_max_chunk_bytes(max_chunk_bytes)
-
-        if context_lines is not None and (
-            not isinstance(context_lines, int) or context_lines < 0
-        ):
-            raise ValueError("context_lines must be a non-negative integer or None")
-
-        options = _LoadOptions(
+        options = resolve_load_options(
             max_chunk_lines=max_chunk_lines,
             skip_trivial=skip_trivial,
             skip_generated=skip_generated,
@@ -363,9 +383,11 @@ class DiffChunkTools:
             result["reason"] = session.empty_reason
         return result
 
-    def list_chunks(self, absolute_file_path: str) -> dict[str, Any]:
+    def list_chunks(
+        self, absolute_file_path: str, *, options: _LoadOptions | None = None
+    ) -> dict[str, Any]:
         """List all chunks with their metadata."""
-        session, _ = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path, options=options)
 
         if session.empty_reason is not None:
             return {
@@ -404,9 +426,11 @@ class DiffChunkTools:
         chunk_number: int,
         include_context: bool = True,
         format: str = "raw",
+        *,
+        options: _LoadOptions | None = None,
     ) -> str:
         """Get the content of a specific chunk."""
-        session, _ = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path, options=options)
 
         if session.empty_reason is not None:
             raise ValueError(
@@ -444,9 +468,15 @@ class DiffChunkTools:
 
         return _apply_output_guard(output)
 
-    def find_chunks_for_files(self, absolute_file_path: str, pattern: str) -> list[int]:
+    def find_chunks_for_files(
+        self,
+        absolute_file_path: str,
+        pattern: str,
+        *,
+        options: _LoadOptions | None = None,
+    ) -> list[int]:
         """Find chunks containing files matching the given pattern."""
-        session, _ = self._get_session(absolute_file_path)
+        session, _ = self._get_session(absolute_file_path, options=options)
 
         if not isinstance(pattern, str) or not pattern.strip():
             raise ValueError(
@@ -457,9 +487,17 @@ class DiffChunkTools:
 
         return matching_chunks
 
-    def get_file_diff(self, absolute_file_path: str, file_path: str) -> str:
+    def get_file_diff(
+        self,
+        absolute_file_path: str,
+        file_path: str,
+        *,
+        options: _LoadOptions | None = None,
+    ) -> str:
         """Extract the diff for a single file from a loaded diff."""
-        session, sections = self._get_session(absolute_file_path, with_files=True)
+        session, sections = self._get_session(
+            absolute_file_path, options=options, with_files=True
+        )
 
         if session.empty_reason is not None:
             raise ValueError(
@@ -509,6 +547,8 @@ class DiffChunkTools:
         absolute_file_path: str,
         file_paths: list[str],
         max_bytes: int = 20_000,
+        *,
+        options: _LoadOptions | None = None,
     ) -> dict[str, Any]:
         """Extract the diffs for multiple files in one parse pass."""
         if not isinstance(file_paths, list) or not file_paths:
@@ -522,7 +562,9 @@ class DiffChunkTools:
         if not isinstance(max_bytes, int) or max_bytes <= 0:
             raise ValueError("max_bytes must be a positive integer")
 
-        session, sections = self._get_session(absolute_file_path, with_files=True)
+        session, sections = self._get_session(
+            absolute_file_path, options=options, with_files=True
+        )
 
         if session.empty_reason is not None:
             return {

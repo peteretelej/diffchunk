@@ -65,6 +65,46 @@ Then update your MCP client configuration to call `diffchunk-mcp` directly:
 }
 ```
 
+## Command-line navigation
+
+The installed `diffchunk-mcp` executable also supports one-shot commands against a local patch. Each command exits when it has produced its result. Run `diffchunk-mcp` without arguments to start the MCP server.
+
+```bash
+diffchunk-mcp cli info
+diffchunk-mcp cli summary --patch changes.diff
+diffchunk-mcp cli list --patch changes.diff
+diffchunk-mcp cli chunk --patch changes.diff --number 1 --format annotated
+diffchunk-mcp cli find --patch changes.diff --pattern '*.py'
+diffchunk-mcp cli file --patch changes.diff --path src/main.py
+diffchunk-mcp cli files --patch changes.diff --path '*.py' --path README.md --max-bytes 20000
+```
+
+Run `diffchunk-mcp cli --help` for available commands and append `--help` to any command for its options. Patch paths may be absolute or relative to your working directory, and `~` expands to your home directory. File names and patterns refer to paths in the patch. Matching follows the corresponding MCP tool, including case-insensitive and glob matching. A single-file read must match one file in the current filtered view. A batch can also return files filtered out of a non-empty view.
+
+Each live command accepts these load options:
+
+| Option | Default |
+| --- | --- |
+| `--max-chunk-lines N` | 1000 |
+| `--max-chunk-bytes N` | `DIFFCHUNK_MAX_CHUNK_BYTES`, or 12000 if unset |
+| `--skip-trivial` / `--no-skip-trivial` | Skip trivial changes |
+| `--skip-generated` / `--no-skip-generated` | Skip generated files |
+| `--include-patterns GLOBS` | All paths (comma-separated patterns) |
+| `--exclude-patterns GLOBS` | No extra exclusions (comma-separated patterns) |
+| `--context-lines N` | Keep all patch context (`0` keeps only changes) |
+
+Chunk numbers belong to the live view produced by the given patch and options. Use the same patch bytes and options when listing and retrieving chunks across invocations. `chunk --format` accepts `raw` (default), `annotated` and `compact`. `--no-include-context` omits the chunk heading. The chunk output guard uses `DIFFCHUNK_MAX_OUTPUT_BYTES` (default 19000) and reports `[TRUNCATED]` when applied. For `files`, the separate `--max-bytes` limit (default 20000) applies to the files payload, which contains whole files only and names omitted paths. These limits apply to the existing tool results inside the CLI response.
+
+Successful commands write one compact UTF-8 JSON object followed by a newline to stdout:
+
+```json
+{"response_version":1,"operation":"find","result":[1,2]}
+```
+
+The result carries the corresponding tool's native structured value or diff string. Add `--text` after the operation to display a readable result (plain diff for strings, indented JSON for structured responses). Exit status `0` means success or help, `2` means invalid command usage and `1` means an operation failed. Errors report a diagnostic on stderr. An empty or fully filtered patch can produce a successful empty result; requesting an individual chunk or file from that view produces an error.
+
+`cli info` returns the installed `package_version`, supported `operations`, `readable_formats`, `writable_formats`, and `parser_compatibility`. The format lists are empty and parser compatibility is null when reusable comparison features are unavailable. Check the reported capabilities before selecting a command.
+
 ## Usage
 
 Your AI assistant can now handle massive changesets that previously caused failures in Cline, Roocode, Cursor, and other tools.

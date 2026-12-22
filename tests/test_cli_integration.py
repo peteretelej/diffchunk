@@ -1,15 +1,117 @@
 """CLI integration tests for main.py entry point."""
 
+import json
 import platform
 import queue
 import subprocess
 import sys
 import threading
 import time
+from importlib.metadata import version
+from pathlib import Path
 
 import pytest
 
 READY_BANNER = "Server ready - waiting for MCP client connection"
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _run_cli(*args):
+    return subprocess.run(
+        [sys.executable, "-m", "src.main", *args],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize(
+    "operation", [None, "info", "summary", "list", "chunk", "find", "file", "files"]
+)
+def test_one_shot_help(operation):
+    args = ["cli", operation, "--help"] if operation else ["cli"]
+    run = _run_cli(*args)
+    assert run.returncode == 0
+    assert b"usage:" in run.stdout
+    assert b"diffchunk-mcp cli" in run.stdout
+    if operation is not None:
+        assert f"cli {operation}".encode() in run.stdout
+    assert run.stderr == b""
+
+
+def test_one_shot_info_and_module_boundary():
+    run = _run_cli("cli", "info")
+    assert run.returncode == 0 and run.stderr == b""
+    assert json.loads(run.stdout) == {
+        "response_version": 1,
+        "operation": "info",
+        "result": {
+            "package_version": version("diffchunk"),
+            "operations": ["info", "summary", "list", "chunk", "find", "file", "files"],
+            "readable_formats": [],
+            "writable_formats": [],
+            "parser_compatibility": None,
+        },
+    }
+    boundary = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from src.main import main; sys.argv = ['diffchunk-mcp', 'cli', 'info']; assert main() == 0; assert 'src.server' not in sys.modules",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert boundary.returncode == 0, boundary.stderr
+    assert boundary.stderr == b""
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["cli", "unknown"],
+        ["cli", "list"],
+        ["cli", "chunk", "--patch", "unused"],
+        ["cli", "files", "--patch", "unused"],
+        ["cli", "info", "--patch", "unused"],
+        ["cli", "list", "--patch", "unused", "--number", "1"],
+        ["cli", "list", "--patch", "unused", "--skip-trivial", "--no-skip-trivial"],
+        ["cli", "chunk", "--number", "abc", "--patch", "unused"],
+        ["--", "cli", "info"],
+    ],
+)
+def test_one_shot_usage_errors(args):
+    run = _run_cli(*args)
+    assert run.returncode == 2
+    assert run.stdout == b""
+    assert b"error:" in run.stderr and b"Server ready" not in run.stderr
+
+
+def test_one_shot_operation_errors_and_text(tmp_path):
+    missing = _run_cli("cli", "list", "--patch", str(tmp_path / "missing.diff"))
+    assert missing.returncode == 1 and not missing.stdout
+    assert b"Diff file not found" in missing.stderr
+    assert b"Traceback" not in missing.stderr
+    patch = "tests/test_data/minimal_working.diff"
+    for flags, reason in [
+        (["--context-lines", "-1"], b"context_lines must be"),
+        (["--max-chunk-lines", "0"], b"max_chunk_lines must be"),
+        (["--max-chunk-bytes", "0"], b"max_chunk_bytes must be"),
+    ]:
+        run = _run_cli("cli", "list", "--patch", patch, *flags)
+        assert run.returncode == 1 and not run.stdout
+        assert reason in run.stderr
+    raw = _run_cli("cli", "file", "--patch", patch, "--path", "file1.txt", "--text")
+    assert raw.returncode == 0 and raw.stderr == b""
+    assert (
+        raw.stdout.startswith(b"diff --git") and b"-old line\n+new line" in raw.stdout
+    )
+    assert raw.stdout.endswith(b"\n")
 
 
 def _start_stderr_collector(process: subprocess.Popen) -> queue.Queue:
