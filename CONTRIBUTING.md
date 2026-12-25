@@ -60,9 +60,23 @@ From the repository root, use [Smokepod 1.4.0](https://github.com/peteretelej/sm
 uv run --locked --python 3.11 python -I smoke/run.py --smokepod /path/to/smokepod
 ```
 
-The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it. It also prints the installed launcher path, checks the CLI capabilities and live navigation, and exercises a saved rename comparison in independent processes after the writer exits and the original patch is removed. It rejects changed patch bytes and a wrong snapshot ID.
+The runner builds a wheel, installs it with locked runtime dependencies in a temporary environment, and exercises the installed `diffchunk-mcp` outside the checkout. The Smokepod suite covers all seven tools. The companion client (`smoke/contract.py`) checks initialization, tool discovery, and the `diffchunk://current` resource before loading a diff, after loading it, and after unloading it. It also prints the installed launcher path and observed public capabilities, checks legacy CLI capabilities, live navigation, and a saved format 1 rename comparison after the writer exits and the original patch is removed, and verifies the versioned evidence workflow (`cli info --evidence`, format 2 indexing and relocation, alternate path interpretation, bounded `--bytes` pagination and reassembly, `--check-sources` agreement with full Git blob IDs and a same-size stale control, changed-patch and wrong-snapshot rejection, and post-removal bounds).
 
-On pull requests, CI runs the reviewed checks from the base revision against the candidate wheel. When the checks change, CI also runs the proposed checks. During initial adoption only the proposed checks exist.
+On pull requests, CI runs the reviewed checks from the base revision against the candidate wheel. When the checks change, CI also runs the proposed checks. Portable CI runs without `DIFFCHUNK_SMOKE_LEGACY_LAUNCHER` set so it never depends on a locally installed legacy build.
+
+#### Local cross-version reference run
+
+To verify bidirectional compatibility against a separate existing legacy installation (for example an external Diffchunk 1.1.0 installation outside the checkout), set the test-only process variable `DIFFCHUNK_SMOKE_LEGACY_LAUNCHER` to the explicit absolute path of the reference executable and run both the archived baseline checks and the candidate checks against the same installed wheel:
+
+```sh
+DIFFCHUNK_SMOKE_LEGACY_LAUNCHER=/path/to/legacy/diffchunk-mcp \
+  uv run --locked --python 3.11 python -I smoke/run.py \
+    --smokepod /path/to/smokepod \
+    --checks /path/to/baseline/smoke \
+    --checks smoke
+```
+
+On Windows PowerShell, set `$env:DIFFCHUNK_SMOKE_LEGACY_LAUNCHER = 'C:\path\to\legacy\diffchunk-mcp.exe'` in the invoking process before running `smoke/run.py` with `smokepod.exe`. The companion never searches `PATH` for a legacy reference and removes `DIFFCHUNK_SMOKE_LEGACY_LAUNCHER` from launched client environments. It requires distinct resolved file identity and legacy capabilities (package `1.1.0`, format `1` only, and rejection of `cli info --evidence`), uses the reference as the oracle for resuming a format `1` continuation token alongside the candidate, confirms the reference opens a candidate format `1` file, and confirms the reference explicitly rejects a candidate format `2` file without modifying it. This variable is unset in portable CI and required for local cross-version acceptance runs. Keep the published-wheel verification procedure below separate from local candidate wheel checks.
 
 ### MCP Integration Testing
 

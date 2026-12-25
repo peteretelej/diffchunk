@@ -128,13 +128,27 @@ Checksums detect accidental corruption. Neither a checksum nor a snapshot ID aut
 Consumers that need explicit path semantics, section byte spans, gap accounting or Git object-format handling can opt into the versioned evidence workflow without changing legacy defaults. Bare `diffchunk-mcp cli info` continues to report format 1 and parser compatibility 1. Discover evidence capabilities under the same `response_version: 1` envelope with `cli info --evidence`:
 
 ```sh
+# Discover evidence capabilities (fails with exit 2 on older installations lacking --evidence)
 diffchunk-mcp cli info --evidence
+
+# Prepare a format 2 evidence index with explicit path and Git object-format declarations
 diffchunk-mcp cli index --patch changes.diff --out evidence.json --paths git --git-object-format sha1
-diffchunk-mcp cli info --evidence --file evidence.json
-diffchunk-mcp cli lookup --patch changes.diff --paths git --inventory
+
+# Inspect or query saved format 2 metadata without the original patch (reports patch_verified: false)
+diffchunk-mcp cli info --evidence --file evidence.json --expect-id SNAPSHOT_ID
+diffchunk-mcp cli lookup --evidence --file evidence.json --expect-id SNAPSHOT_ID --inventory
+
+# Direct and saved-with-verification reads
+diffchunk-mcp cli lookup --patch changes.diff --paths git --git-object-format sha1 --inventory
+diffchunk-mcp cli lookup --patch changes.diff --paths literal --inventory
 diffchunk-mcp cli lookup --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --path new.py
-diffchunk-mcp cli lookup --bytes --patch changes.diff --paths git --expect-id SNAPSHOT_ID --section-id 1
-diffchunk-mcp cli lookup --bytes --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --section-id 1 --section-id 3
+
+# Bounded original section bytes and continuation reassembly under --max-bytes
+diffchunk-mcp cli lookup --bytes --patch changes.diff --paths git --git-object-format sha1 --expect-id SNAPSHOT_ID --section-id 1 --max-bytes 20000
+diffchunk-mcp cli lookup --bytes --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --section-id 1 --max-bytes 20000
+diffchunk-mcp cli lookup --bytes --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --section-id 1 --max-bytes 20000 --continuation TOKEN
+
+# Source-side transformation and full Git blob ID checks
 diffchunk-mcp cli lookup --check-sources --patch changes.diff --paths git --git-object-format sha1 --expect-id SNAPSHOT_ID --section-id 1 --old-file old.py --new-file new.py
 diffchunk-mcp cli lookup --check-sources --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --section-id 1 --old-absent --new-file added.py
 ```
@@ -192,4 +206,10 @@ The response is one atomic UTF-8 JSON object bounded by `--max-bytes` (including
 
 Git blob checks hash the exact raw bytes supplied by the caller. In repositories using Git clean/smudge filters, CRLF conversion (`autocrlf` / `text`), or `ident` expansion, working-tree bytes can differ from the filtered blob stored in Git's object database; supply the exact blob bytes (for example via `git cat-file blob`) when comparing against Git index labels. Diffchunk does not verify revision provenance, filesystem modes, clean/smudge filter configuration, or whole-tree coverage; the caller remains responsible for trusted source acquisition and any conclusion about commits or trees.
 
-Saved format 2 files use the same canonical UTF-8 JSON, integrity checksum, no-replacement hard-link publication and `info --evidence --file` recovery model as format 1. They contain only validated metadata and caller provenance, never patch bodies, source text or filesystem locations, and can be relocated freely after preparation. Older readers (such as Diffchunk 1.1.0) lack `--evidence` and `--paths` and reject format 2 files. Diffchunk never rewrites or silently migrates saved comparisons; keep the original patch to prepare a fresh comparison when switching formats or interpretations, and manage file retention and removal in the calling workflow.
+Saved format 2 files use the same canonical UTF-8 JSON, integrity checksum, no-replacement hard-link publication and `info --evidence --file` recovery model as format 1. They contain only validated metadata and caller provenance, never patch bodies, source text or filesystem locations, and can be relocated freely after preparation. After the original patch is moved or deleted, historical metadata inspection (`info --evidence --file` and metadata `lookup --evidence --file` without `--verify-patch`) still succeeds with `patch_verified: false`, while body-dependent `--bytes` and `--check-sources` fail because they require verified original patch bytes on every call.
+
+Capability discovery and limits:
+
+- **Older installations**: Older readers (such as Diffchunk 1.1.0) reject `cli info --evidence` with usage exit status `2` and reject saved format 2 files passed to `cli info --file` or `cli lookup --file` with exit status `1` without modifying the file. Always check `cli info --evidence` (requiring `response_version: 1`, `parser_compatibility: 2`, format `2` in `readable_formats`/`writable_formats`, and the needed `projections`) before invoking evidence commands, and stop or fall back to legacy format 1 when unsupported.
+- **No silent migration**: Diffchunk never rewrites or migrates saved comparisons across formats or interpretations. Keep the original patch to prepare a fresh comparison when switching formats, path semantics, or Git object formats, and manage file retention and removal in the calling workflow.
+- **Caller responsibilities**: Diffchunk operates strictly on the patch bytes and explicit source files supplied to each command. It does not discover filesystem paths from patch labels, access repositories, verify Git revision provenance, account for Git clean/smudge or CRLF filters, authenticate checksums or snapshot IDs, or prove whole-tree coverage. The caller owns trusted input selection, revision provenance, and any conclusions about commits or trees.
