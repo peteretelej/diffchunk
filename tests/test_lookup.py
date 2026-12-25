@@ -869,3 +869,700 @@ def test_evidence_continuation_binding_and_version_isolation(tmp_path, run):
         token,
         error="Invalid continuation",
     )
+
+
+def _reassemble_bytes(pages, expected_snapshot_id):
+    """Reassemble sections from paged bytes responses while checking every invariant."""
+    sections = {}
+    section_order = []
+    missing_ids = []
+    omissions = []
+    gaps = []
+    for page in pages:
+        assert page["projection"] == "bytes"
+        assert page["snapshot_id"] == expected_snapshot_id
+        assert page["patch_verified"] is True
+        for frag in page["sections"]:
+            raw_piece = base64.b64decode(frag["bytes_base64"], validate=True)
+            assert len(raw_piece) == frag["byte_length"] and frag["byte_length"] >= 1
+            sid = frag["id"]
+            if sid not in sections:
+                assert frag["byte_offset"] == 0
+                sections[sid] = {
+                    "meta": {
+                        "id": sid,
+                        "start": frag["start"],
+                        "total_bytes": frag["total_bytes"],
+                        "sha256": frag["sha256"],
+                        "kind": frag["kind"],
+                        "coordinate_status": frag["coordinate_status"],
+                        "text_status": frag["text_status"],
+                        "reason": frag["reason"],
+                    },
+                    "buf": bytearray(raw_piece),
+                    "final": frag["section_final"],
+                }
+                section_order.append(sid)
+            else:
+                entry = sections[sid]
+                assert not entry["final"]
+                assert frag["byte_offset"] == len(entry["buf"])
+                for key in (
+                    "start",
+                    "total_bytes",
+                    "sha256",
+                    "kind",
+                    "coordinate_status",
+                    "text_status",
+                    "reason",
+                ):
+                    assert frag[key] == entry["meta"][key]
+                entry["buf"].extend(raw_piece)
+                entry["final"] = frag["section_final"]
+        missing_ids.extend(page["missing_section_ids"])
+        omissions.extend(page["omissions"])
+        gaps.extend(page["gaps"])
+    assert section_order == sorted(section_order)
+    for sid, entry in sections.items():
+        assert entry["final"] is True
+        assembled = bytes(entry["buf"])
+        assert len(assembled) == entry["meta"]["total_bytes"]
+        assert hashlib.sha256(assembled).hexdigest() == entry["meta"]["sha256"]
+    return sections, missing_ids, omissions, gaps
+
+
+def _follow_bytes(run, patch, *flags, budget=20000):
+    pages = []
+    seen_tokens = set()
+    token = None
+    while True:
+        call_flags = [*flags, "--max-bytes", str(budget)]
+        if token is not None:
+            call_flags.extend(["--continuation", token])
+        page, raw = run(patch, *call_flags)
+        assert len(raw) <= budget
+        pages.append(page)
+        token = page["continuation"]
+        if page["delivery_complete"]:
+            assert token is None
+            return pages
+        assert token and token not in seen_tokens
+        seen_tokens.add(token)
+
+
+def test_bytes_arbitrary_slices_repeated_names_terminators_and_exclusions(
+    tmp_path, run
+):
+    preamble = b"commit 0123456789abcdef\nAuthor: Test <t@example.org>\n\n    secret preamble\n\n"
+    sec1 = (
+        b"diff --git a/dup.txt b/dup.txt\n"
+        b"--- a/dup.txt\n+++ b/dup.txt\n"
+        b"@@ -1 +1 @@\n-first version\n+first updated\n"
+    )
+    sec2 = (
+        b"diff --git a/dup.txt b/dup.txt\r\n"
+        b"--- a/dup.txt\r\n+++ b/dup.txt\r\n"
+        b"@@ -1,2 +1,2 @@\r\n"
+        b"-crlf line\r\n+crlf new\r\n"
+        b" mixed end\n"
+        b"\\ No newline at end of file\n"
+    )
+    unrequested = (
+        b"diff --git a/unrequested.txt b/unrequested.txt\n"
+        b"--- a/unrequested.txt\n+++ b/unrequested.txt\n"
+        b"@@ -1 +1 @@\n-DO_NOT_LEAK_UNREQUESTED\n+SECRET_NEIGHBOR\n"
+    )
+    bad_middle = (
+        b"diff --git a/bad.bin b/bad.bin\n"
+        b"--- a/bad.bin\n+++ b/bad.bin\n"
+        b"@@ -1 +1 @@\n-\xff\xfe\xfd\n+ok\n"
+    )
+    gitlink = (
+        b"diff --git a/sub b/sub\n"
+        b"index 1111111..2222222 160000\n"
+        b"--- a/sub\n+++ b/sub\n"
+        b"@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n"
+    )
+    binary = (
+        b"diff --git a/img.bin b/img.bin\nBinary files a/img.bin and b/img.bin differ\n"
+    )
+    no_eol_last = (
+        b"diff --git a/noeol.txt b/noeol.txt\n"
+        b"--- a/noeol.txt\n+++ b/noeol.txt\n"
+        b"@@ -1 +1 @@\n-old\n+no trailing eol"
+    )
+    # Use a patch with preamble + signature separately (since signature needs trailing newline)
+    sig = b"-- \n2.46.0\n\n"
+    full = preamble + sec1 + sec2 + unrequested + bad_middle + gitlink + binary + sig
+    patch = tmp_path / "rich_bytes.diff"
+    patch.write_bytes(full)
+
+    inv, _ = run(patch, "--paths", "git", "--encoding", "utf-8", "--inventory")
+    sid = inv["snapshot_id"]
+
+    # Outer IDs around bounded bad middle + mixed order + duplicate + missing IDs; exclude unrequested section 3.
+    flags = [
+        "--bytes",
+        "--paths",
+        "git",
+        "--encoding",
+        "utf-8",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "6",
+        "--section-id",
+        "2",
+        "--section-id",
+        "99",
+        "--section-id",
+        "2",
+        "--section-id",
+        "1",
+        "--section-id",
+        "5",
+        "--section-id",
+        "88",
+        "--section-id",
+        "99",
+    ]
+    pages = _follow_bytes(run, patch, *flags, budget=20000)
+    assert len(pages) == 1
+    sections, missing_ids, omissions, gaps = _reassemble_bytes(pages, sid)
+    assert list(sections.keys()) == [1, 2, 5, 6]
+    assert bytes(sections[1]["buf"]) == sec1
+    assert bytes(sections[2]["buf"]) == sec2
+    assert bytes(sections[5]["buf"]) == gitlink
+    assert bytes(sections[6]["buf"]) == binary
+    assert sections[5]["meta"]["kind"] == "unsupported"
+    assert sections[5]["meta"]["reason"] == "unsupported_gitlink"
+    assert sections[6]["meta"]["reason"] == "binary"
+    assert missing_ids == [99, 88]
+    assert omissions == [
+        {"section_id": 4, "reason": "undecodable_hunk_payload"},
+        {"section_id": 5, "reason": "unsupported_gitlink"},
+    ]
+    assert [g["kind"] for g in gaps] == ["preamble", "signature"]
+    # Delivery finished, but extraction is still incomplete due to omissions.
+    assert pages[-1]["delivery_complete"] is True
+    assert pages[-1]["scope"]["extraction_complete"] is False
+    assert pages[-1]["scope"]["complete"] is False
+
+    # Verify unrequested body, preamble, and signature bytes are absent from stdout.
+    _, raw_out = run(patch, *flags)
+    for forbidden_bytes in (
+        b"DO_NOT_LEAK_UNREQUESTED",
+        b"SECRET_NEIGHBOR",
+        b"secret preamble",
+        b"2.46.0",
+    ):
+        assert forbidden_bytes not in raw_out
+        assert base64.b64encode(forbidden_bytes) not in raw_out
+
+    # Selecting the bounded unsupported undecodable UTF-8 section directly delivers its exact original bytes with reason.
+    bad_pages = _follow_bytes(
+        run,
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--encoding",
+        "utf-8",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "4",
+        budget=20000,
+    )
+    bad_sections, _, _, _ = _reassemble_bytes(bad_pages, sid)
+    assert bytes(bad_sections[4]["buf"]) == bad_middle
+    assert bad_sections[4]["meta"]["kind"] == "unsupported"
+    assert bad_sections[4]["meta"]["reason"] == "undecodable_hunk_payload"
+    assert bad_sections[4]["meta"]["text_status"] == "unavailable"
+    assert bad_sections[4]["meta"]["coordinate_status"] == "available"
+
+    # Missing final newline at EOF preserved byte-for-byte.
+    noeol_patch = tmp_path / "noeol.diff"
+    noeol_patch.write_bytes(no_eol_last)
+    noeol_inv, _ = run(noeol_patch, "--paths", "git", "--inventory")
+    noeol_pages = _follow_bytes(
+        run,
+        noeol_patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        noeol_inv["snapshot_id"],
+        "--section-id",
+        "1",
+    )
+    noeol_secs, _, _, _ = _reassemble_bytes(noeol_pages, noeol_inv["snapshot_id"])
+    assert bytes(noeol_secs[1]["buf"]) == no_eol_last
+    assert noeol_pages[-1]["scope"]["extraction_complete"] is True
+
+    # Accounted preamble + signature alone do NOT make extraction incomplete.
+    clean_patch = tmp_path / "clean_gaps.diff"
+    clean_patch.write_bytes(preamble + sec1 + sig)
+    clean_inv, _ = run(clean_patch, "--paths", "git", "--inventory")
+    clean_pages = _follow_bytes(
+        run,
+        clean_patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        clean_inv["snapshot_id"],
+        "--section-id",
+        "1",
+    )
+    clean_secs, _, clean_omissions, clean_gaps = _reassemble_bytes(
+        clean_pages, clean_inv["snapshot_id"]
+    )
+    assert bytes(clean_secs[1]["buf"]) == sec1
+    assert clean_omissions == []
+    assert [g["kind"] for g in clean_gaps] == ["preamble", "signature"]
+    assert clean_pages[-1]["scope"]["extraction_complete"] is True
+    assert clean_pages[-1]["scope"]["bytes_complete"] is True
+    assert clean_pages[-1]["scope"]["complete"] is True
+
+
+@pytest.mark.parametrize("encoding_case", ["utf-8-sig", "utf-16", "utf-32", "latin-1"])
+def test_bytes_preserves_encoded_section_bytes(tmp_path, run, encoding_case):
+    text_body = (
+        "diff --git a/café.txt b/café.txt\n"
+        "--- a/café.txt\n+++ b/café.txt\n"
+        "@@ -1 +1 @@\n"
+        f"-{'naïve-' * 40}\n"
+        f"+{'résumé-' * 40}\n"
+    )
+    raw = text_body.encode(encoding_case)
+    patch = tmp_path / f"{encoding_case}.diff"
+    patch.write_bytes(raw)
+    prep = ["--paths", "git"]
+    if encoding_case == "latin-1":
+        prep.extend(["--encoding", "latin-1"])
+    inv, _ = run(patch, *prep, "--inventory")
+    sid = inv["snapshot_id"]
+    span = inv["sections"][0]["span"]
+    expected_slice = raw[span["start"] : span["end"]]
+
+    # Force multi-page splitting across multi-byte code units (UTF-8/16/32).
+    pages = _follow_bytes(
+        run,
+        patch,
+        "--bytes",
+        *prep,
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        budget=1450,
+    )
+    assert len(pages) >= 2
+    sections, _, _, gaps = _reassemble_bytes(pages, sid)
+    assert bytes(sections[1]["buf"]) == expected_slice
+    if encoding_case in ("utf-8-sig", "utf-16", "utf-32"):
+        assert gaps[0]["kind"] == "bom"
+        assert span["start"] == gaps[0]["span"]["end"]
+
+
+@pytest.mark.parametrize("text", [False, True])
+def test_bytes_long_line_budgets_and_shorter_final_page(tmp_path, run, text):
+    # Single very long line with multi-byte UTF-8 characters spanning multiple pages.
+    long_line = ("é" * 600 + "X") * 3
+    raw_sec = (
+        f"diff --git a/long.txt b/long.txt\n"
+        f"--- a/long.txt\n+++ b/long.txt\n"
+        f"@@ -1 +1 @@\n-old\n+{long_line}\n"
+    ).encode()
+    patch = tmp_path / "long_line.diff"
+    patch.write_bytes(raw_sec)
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+    base_flags = [
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        *(("--text",) if text else ()),
+    ]
+
+    # Oversized budget delivers in one page; exact budget matches byte-for-byte.
+    complete, complete_raw = run(patch, *base_flags, "--max-bytes", "100000")
+    assert complete["delivery_complete"] is True
+    assert complete["sections"][0]["section_final"] is True
+    assert (
+        run(patch, *base_flags, "--max-bytes", str(len(complete_raw)))[1]
+        == complete_raw
+    )
+
+    # Narrow budget splits the single long line across several pages.
+    narrow = 2200 if text else 1500
+    pages = _follow_bytes(run, patch, *base_flags, budget=narrow)
+    assert len(pages) >= 4
+    assert any(not p["sections"][0]["section_final"] for p in pages[:-1])
+    assert pages[-1]["sections"][-1]["section_final"] is True
+    sections, _, _, _ = _reassemble_bytes(pages, sid)
+    assert bytes(sections[1]["buf"]) == raw_sec
+    run(patch, *base_flags, "--max-bytes", "1000", error="Byte budget")
+
+    # Shorter final page: a small section fits at exact complete size even when
+    # a partial response with continuation token would exceed that budget.
+    tiny = tmp_path / "tiny.diff"
+    tiny_bytes = section("t.py").encode("utf-8")
+    tiny.write_bytes(tiny_bytes)
+    tiny_inv, _ = run(tiny, "--paths", "git", "--inventory")
+    tiny_flags = [
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        tiny_inv["snapshot_id"],
+        "--section-id",
+        "1",
+        *(("--text",) if text else ()),
+    ]
+    _, tiny_raw = run(tiny, *tiny_flags, "--max-bytes", "20000")
+    assert run(tiny, *tiny_flags, "--max-bytes", str(len(tiny_raw)))[1] == tiny_raw
+    run(
+        tiny,
+        *tiny_flags,
+        "--max-bytes",
+        str(len(tiny_raw) - 1),
+        error="Byte budget",
+    )
+
+
+def test_bytes_body_then_paged_missing_omissions_and_gaps(tmp_path, run):
+    # Build a patch with 1 requested section, 1 missing ID, and many omissions + unassigned gaps
+    # so disclosures spill past the body fragment across multiple pages.
+    parts = [section("target.py").encode()]
+    for i in range(12):
+        parts.append(b"\n")
+        parts.append(
+            f"diff --git a/sub{i} b/sub{i}\n"
+            f"index 1111111..2222222 160000\n"
+            f"--- a/sub{i}\n+++ b/sub{i}\n"
+            f"@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n".encode()
+        )
+    raw = b"".join(parts)
+    patch = tmp_path / "disclosures.diff"
+    patch.write_bytes(raw)
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+    flags = [
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--section-id",
+        "999",
+    ]
+    pages = _follow_bytes(run, patch, *flags, budget=1500)
+    assert len(pages) >= 3
+    # The page that finishes section 1 has section_final=True while delivery_complete=False.
+    final_body_page = next(
+        p for p in pages if any(s["section_final"] for s in p["sections"])
+    )
+    assert final_body_page["delivery_complete"] is False
+    assert final_body_page["continuation"] is not None
+    # Later pages carry disclosures only (no duplicate sections).
+    assert pages[-1]["sections"] == []
+    assert pages[-1]["delivery_complete"] is True
+    assert pages[-1]["scope"]["extraction_complete"] is False
+    sections, missing_ids, omissions, gaps = _reassemble_bytes(pages, sid)
+    assert bytes(sections[1]["buf"]) == parts[0]
+    assert missing_ids == [999]
+    assert len(omissions) == 12
+    assert len(gaps) == 12
+
+
+def test_bytes_cursor_validation_boundary_corruption_and_selector_errors(tmp_path, run):
+    patch = tmp_path / "cursor_bytes.diff"
+    sec1 = section("a.py", "@@ -1 +1 @@\n-old\n+" + ("x" * 600) + "\n").encode()
+    sec2 = section("b.py").encode()
+    patch.write_bytes(sec1 + b"\n" + sec2)
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+    flags = [
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--section-id",
+        "2",
+        "--section-id",
+        "99",
+        "--max-bytes",
+        "1500",
+    ]
+    page1, _ = run(patch, *flags)
+    token = page1["continuation"]
+    assert token
+
+    # Mutating query constraints, projection, output controls, or patch rejects resume.
+    for changed in [
+        [
+            "--bytes",
+            "--paths",
+            "git",
+            "--expect-id",
+            sid,
+            "--section-id",
+            "1",
+            "--section-id",
+            "2",
+            "--max-bytes",
+            "1500",
+        ],
+        [
+            "--bytes",
+            "--paths",
+            "git",
+            "--expect-id",
+            sid,
+            "--section-id",
+            "1",
+            "--section-id",
+            "2",
+            "--section-id",
+            "99",
+            "--max-bytes",
+            "1501",
+        ],
+        [*flags, "--text"],
+        [
+            "--paths",
+            "git",
+            "--expect-id",
+            sid,
+            "--section-id",
+            "1",
+            "--section-id",
+            "2",
+            "--section-id",
+            "99",
+            "--max-bytes",
+            "1500",
+        ],
+    ]:
+        run(patch, *changed, "--continuation", token, error="Invalid continuation")
+
+    # Craft corrupt or impossible positions including exact section boundary and non-zero offset on indivisible items.
+    encoded, _ = token.split(".")
+    cursor = json.loads(base64.urlsafe_b64decode(encoded))
+    assert cursor[0] == 2
+    sec1_len = len(sec1)
+    for bad_pos in (
+        [0, 0],  # zero progress at start
+        [0, -1],  # negative offset
+        [0, sec1_len],  # exact extent end (must advance to [1, 0])
+        [0, sec1_len + 1],  # past extent end
+        [2, 1],  # non-zero offset on missing_section_id (item index 2)
+        [3, 1],  # non-zero offset on gap (item index 3)
+        [4, 0],  # item index == len(items)
+        [-1, 0],  # negative item index
+        [True, 0],  # bool item index
+        [0, True],  # bool byte offset
+        [0, 1.5],  # float byte offset
+        1,  # scalar unit position from inventory/detail
+    ):
+        data = json.dumps(
+            [cursor[0], cursor[1], bad_pos], separators=(",", ":")
+        ).encode()
+        bad_token = (
+            base64.urlsafe_b64encode(data).decode()
+            + "."
+            + hashlib.sha256(data).hexdigest()
+        )
+        run(patch, *flags, "--continuation", bad_token, error="Invalid continuation")
+
+    # Conflicting selectors and missing required options fail cleanly.
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--inventory",
+        error="--bytes requires one or more --section-id",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--path",
+        "a.py",
+        error="--bytes requires one or more --section-id",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--path",
+        "a.py",
+        error="--bytes requires one or more --section-id",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        error="--bytes requires one or more --section-id",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--section-id",
+        "1",
+        error="--bytes requires --expect-id",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        error="--bytes with --patch requires --paths",
+    )
+    run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        "0" * 64,
+        "--section-id",
+        "1",
+        error="Expected snapshot ID",
+    )
+
+    # Uncertain frame fails cleanly without leaking section bytes.
+    bad_frame = tmp_path / "uncertain.diff"
+    bad_frame.write_bytes(sec1 + b"NOT A VALID SECTION OR TRAILER\n")
+    run(
+        bad_frame,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        error="Unexpected patch section content",
+    )
+
+
+def test_bytes_direct_single_read_buffer_and_public_fixture(tmp_path, monkeypatch, run):
+    import src.lookup as lookup_mod
+
+    patch = tmp_path / "race.diff"
+    original = section(
+        "orig.py", "@@ -1 +1 @@\n-ORIGINAL_BYTES\n+KEPT_BYTES\n"
+    ).encode()
+    replacement = section(
+        "orig.py", "@@ -1 +1 @@\n-MUTATED_BYTES!\n+LEAK_BYTES\n"
+    ).encode()
+    patch.write_bytes(original)
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+
+    real_read = lookup_mod.read_local_bytes
+    reads = []
+
+    def replacing_read(path):
+        data = real_read(path)
+        reads.append(path)
+        if Path(path) == patch:
+            patch.write_bytes(replacement)
+        return data
+
+    monkeypatch.setattr(lookup_mod, "read_local_bytes", replacing_read)
+    result, _ = run(
+        patch, "--bytes", "--paths", "git", "--expect-id", sid, "--section-id", "1"
+    )
+    assert len(reads) == 1
+    decoded = base64.b64decode(result["sections"][0]["bytes_base64"], validate=True)
+    assert decoded == original
+    assert b"MUTATED_BYTES" not in decoded
+
+    # Public fixture check.
+    monkeypatch.undo()
+    public = DATA / "react_18.0_to_18.3.diff"
+    pub_bytes = public.read_bytes()
+    pub_inv, _ = run(public, "--paths", "git", "--inventory", "--max-bytes", "200000")
+    pub_sid = pub_inv["snapshot_id"]
+    target = pub_inv["sections"][0]
+    pub_pages = _follow_bytes(
+        run,
+        public,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        pub_sid,
+        "--section-id",
+        str(target["id"]),
+        budget=2500,
+    )
+    pub_secs, _, _, _ = _reassemble_bytes(pub_pages, pub_sid)
+    assert (
+        bytes(pub_secs[target["id"]]["buf"])
+        == pub_bytes[target["span"]["start"] : target["span"]["end"]]
+    )
+
+
+def test_bytes_large_remainder_does_not_encode_full_section(tmp_path, run):
+    # A 1 MiB single-line section with a tiny budget must slice only a bounded prefix.
+    big = (
+        b"diff --git a/huge.txt b/huge.txt\n"
+        b"--- a/huge.txt\n+++ b/huge.txt\n"
+        b"@@ -1 +1 @@\n-a\n+" + (b"Z" * (1024 * 1024)) + b"\n"
+    )
+    patch = tmp_path / "huge.diff"
+    patch.write_bytes(big)
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+    page1, raw1 = run(
+        patch,
+        "--bytes",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--max-bytes",
+        "1500",
+    )
+    assert len(raw1) <= 1500
+    assert page1["delivery_complete"] is False
+    frag = page1["sections"][0]
+    assert frag["byte_offset"] == 0 and 0 < frag["byte_length"] < 1200
+    assert frag["total_bytes"] == len(big)
+    assert frag["section_final"] is False
+    decoded = base64.b64decode(frag["bytes_base64"], validate=True)
+    assert decoded == big[: frag["byte_length"]]

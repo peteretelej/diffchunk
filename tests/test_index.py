@@ -1297,3 +1297,418 @@ def test_evidence_tampered_valid_fact_digest_only_vs_expect_id_and_replay(
     # Body-dependent verification replays from the verified buffer and rejects differing facts even with tampered_id.
     with pytest.raises(ValueError, match="Replayed patch facts do not match"):
         index.read_saved_evidence(str(dest), tampered_id, str(patch), require_body=True)
+
+    # CLI --bytes also rejects the internally consistent tampered index even when --expect-id matches tampered_id.
+    invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        dest,
+        "--expect-id",
+        tampered_id,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        error="Replayed patch facts do not match",
+    )
+
+
+def test_saved_bytes_single_read_auto_replay_and_incompatibilities(
+    tmp_path, monkeypatch, invoke
+):
+    # Deterministic single-read replacement proof for saved --bytes.
+    raw = section("kept.py", "@@ -1 +1 @@\n-ORIGINAL_SAVED\n+KEPT_SAVED\n").encode()
+    replacement = section(
+        "kept.py", "@@ -1 +1 @@\n-REPLACED_SAVED\n+BAD_SAVED!\n"
+    ).encode()
+    patch = tmp_path / "saved_race.diff"
+    patch.write_bytes(raw)
+    saved = tmp_path / "saved_race.json"
+    receipt = invoke("index", "--patch", patch, "--out", saved, "--paths", "git")
+    sid = receipt["snapshot_id"]
+
+    real_read = index.read_local_bytes
+    patch_reads = []
+
+    def replacing_read(path):
+        data = real_read(path)
+        if Path(path) == patch:
+            patch_reads.append(path)
+            patch.write_bytes(replacement)
+        return data
+
+    monkeypatch.setattr(index, "read_local_bytes", replacing_read)
+    res = invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+    )
+    assert len(patch_reads) == 1
+    import base64
+
+    assert base64.b64decode(res["sections"][0]["bytes_base64"], validate=True) == raw
+    monkeypatch.undo()
+    patch.write_bytes(raw)
+
+    # Saved --bytes rejects missing --evidence, missing --expect-id, missing --verify-patch,
+    # saved preparation overrides, and format 1 files.
+    invoke(
+        "lookup",
+        "--bytes",
+        "--file",
+        saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        error="--bytes with --file requires --evidence",
+    )
+    invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        saved,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        error="--bytes requires --expect-id",
+    )
+    invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        saved,
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        error="--bytes with --file requires --verify-patch",
+    )
+    invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch,
+        "--paths",
+        "git",
+        "--section-id",
+        "1",
+        error="Preparation options require --patch",
+    )
+    legacy = tmp_path / "legacy_v1.json"
+    legacy_rec = invoke("index", "--patch", patch, "--out", legacy)
+    invoke(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        legacy,
+        "--expect-id",
+        legacy_rec["snapshot_id"],
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        error="format version 1",
+    )
+
+    # Automatic decoding replay of BOM and detected non-UTF-8 fixtures via CLI --bytes without chardet.
+    for case, case_raw in [
+        ("utf8-bom", b"\xef\xbb\xbf" + section("café").encode("utf-8")),
+        ("utf16-bom", section("café").encode("utf-16")),
+        (
+            "sjis",
+            section(
+                "名前.txt",
+                "@@ -1,8 +1,8 @@\n"
+                + "-日本語のテキストファイルの内容を変更しました\n" * 8
+                + "+新しい日本語のテキストファイルの内容です\n" * 8,
+            ).encode("shift_jis"),
+        ),
+    ]:
+        p = tmp_path / f"{case}_b.diff"
+        f = tmp_path / f"{case}_b.json"
+        p.write_bytes(case_raw)
+        rec = invoke("index", "--patch", p, "--out", f, "--paths", "git")
+
+        def forbid_detect(*args, **kwargs):
+            pytest.fail("Saved --bytes replay must never rerun chardet")
+
+        monkeypatch.setattr(comparison.chardet, "detect", forbid_detect)
+        out = invoke(
+            "lookup",
+            "--bytes",
+            "--evidence",
+            "--file",
+            f,
+            "--expect-id",
+            rec["snapshot_id"],
+            "--verify-patch",
+            p,
+            "--section-id",
+            "1",
+            "--max-bytes",
+            "20000",
+        )
+        assert out["settings"]["decoding_policy"] == "auto"
+        frag = out["sections"][0]
+        assert (
+            base64.b64decode(frag["bytes_base64"], validate=True)
+            == (case_raw[frag["start"] : frag["start"] + frag["total_bytes"]])
+        )
+        monkeypatch.undo()
+
+
+def test_bytes_fresh_process_direct_saved_17_sections_and_stale_resume(tmp_path):
+    import base64
+
+    # 17 sections including repeated filenames, bounded bad middle (section 9), and gitlink (section 10).
+    sec_bytes = []
+    for idx in range(1, 18):
+        if idx == 9:
+            body = (
+                b"diff --git a/bad_mid.bin b/bad_mid.bin\n"
+                b"--- a/bad_mid.bin\n+++ b/bad_mid.bin\n"
+                b"@@ -1 +1 @@\n-\xff\xfe\n+fixed\n"
+            )
+        elif idx == 10:
+            body = (
+                b"diff --git a/submod b/submod\n"
+                b"index 1111111..2222222 160000\n"
+                b"--- a/submod\n+++ b/submod\n"
+                b"@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n"
+            )
+        else:
+            name = "repeated.py" if idx in (2, 7, 14) else f"file_{idx:02d}.py"
+            body = (
+                f"diff --git a/{name} b/{name}\n"
+                f"--- a/{name}\n+++ b/{name}\n"
+                f"@@ -1 +1 @@\n-old_{idx:02d}_payload\n+new_{idx:02d}_payload\n"
+            ).encode()
+        sec_bytes.append(body)
+
+    full_patch = b"".join(sec_bytes)
+    patch = tmp_path / "seventeen.diff"
+    patch.write_bytes(full_patch)
+    saved = tmp_path / "seventeen.json"
+
+    def run_proc(*flags):
+        return subprocess.run(
+            [sys.executable, "-m", "src.main", "cli", *map(str, flags)],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            cwd=Path(__file__).resolve().parents[1],
+            timeout=15,
+        )
+
+    rec_proc = run_proc(
+        "index",
+        "--patch",
+        patch,
+        "--out",
+        saved,
+        "--paths",
+        "git",
+        "--encoding",
+        "utf-8",
+    )
+    assert rec_proc.returncode == 0 and not rec_proc.stderr
+    sid = json.loads(rec_proc.stdout)["result"]["snapshot_id"]
+
+    # Relocate both saved metadata and original patch to a separate directory.
+    reloc_dir = tmp_path / "relocated"
+    reloc_dir.mkdir()
+    reloc_saved = saved.rename(reloc_dir / "moved.json")
+    reloc_patch = patch.rename(reloc_dir / "moved.diff")
+
+    # Request all 17 IDs with duplicates and out-of-order IDs across a multi-page budget.
+    id_flags = []
+    for n in [17, 1, 2, 2, 10, 9, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 7, 99]:
+        id_flags.extend(["--section-id", str(n)])
+
+    def follow_proc(base_flags, budget):
+        assembled = {}
+        missing = []
+        omissions = []
+        token = None
+        pages = 0
+        while True:
+            cmd = [*base_flags, *id_flags, "--max-bytes", str(budget)]
+            if token is not None:
+                cmd.extend(["--continuation", token])
+            proc = run_proc(*cmd)
+            assert proc.returncode == 0 and not proc.stderr, proc.stderr
+            assert proc.stdout.endswith(b"\n") and len(proc.stdout) <= budget
+            res = json.loads(proc.stdout)["result"]
+            assert res["snapshot_id"] == sid and res["patch_verified"] is True
+            pages += 1
+            for frag in res["sections"]:
+                piece = base64.b64decode(frag["bytes_base64"], validate=True)
+                assert len(piece) == frag["byte_length"]
+                fid = frag["id"]
+                if fid not in assembled:
+                    assert frag["byte_offset"] == 0
+                    assembled[fid] = [bytearray(piece), frag]
+                else:
+                    assert not assembled[fid][1]["section_final"]
+                    assert frag["byte_offset"] == len(assembled[fid][0])
+                    assembled[fid][0].extend(piece)
+                    assembled[fid][1] = frag
+            missing.extend(res["missing_section_ids"])
+            omissions.extend(res["omissions"])
+            token = res["continuation"]
+            if res["delivery_complete"]:
+                assert token is None
+                assert res["scope"]["extraction_complete"] is False
+                break
+            assert token
+        return pages, assembled, missing, omissions
+
+    direct_pages, direct_secs, direct_miss, direct_om = follow_proc(
+        [
+            "lookup",
+            "--bytes",
+            "--patch",
+            reloc_patch,
+            "--paths",
+            "git",
+            "--encoding",
+            "utf-8",
+            "--expect-id",
+            sid,
+        ],
+        budget=1800,
+    )
+    saved_pages, saved_secs, saved_miss, saved_om = follow_proc(
+        [
+            "lookup",
+            "--bytes",
+            "--evidence",
+            "--file",
+            reloc_saved,
+            "--expect-id",
+            sid,
+            "--verify-patch",
+            reloc_patch,
+        ],
+        budget=1800,
+    )
+    assert direct_pages >= 4 and saved_pages == direct_pages
+    assert direct_miss == [99] and saved_miss == [99]
+    assert (
+        direct_om
+        == saved_om
+        == [
+            {"section_id": 9, "reason": "undecodable_hunk_payload"},
+            {"section_id": 10, "reason": "unsupported_gitlink"},
+        ]
+    )
+    for idx, expected in enumerate(sec_bytes, 1):
+        for store in (direct_secs, saved_secs):
+            buf, last_frag = store[idx]
+            assert last_frag["section_final"] is True
+            assert bytes(buf) == expected
+            assert len(buf) == last_frag["total_bytes"]
+            assert hashlib.sha256(bytes(buf)).hexdigest() == last_frag["sha256"]
+
+    # Same-size stale patch breaks resume with empty stdout and no body leakage.
+    first_proc = run_proc(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        reloc_saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        reloc_patch,
+        "--section-id",
+        "1",
+        "--section-id",
+        "2",
+        "--max-bytes",
+        "1500",
+    )
+    assert first_proc.returncode == 0
+    resume_token = json.loads(first_proc.stdout)["result"]["continuation"]
+    assert resume_token
+    before = reloc_patch.stat()
+    reloc_patch.write_bytes(full_patch.replace(b"old_01_payload", b"OLD_01_PAYLOAD", 1))
+    os.utime(reloc_patch, ns=(before.st_atime_ns, before.st_mtime_ns))
+    stale_proc = run_proc(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        reloc_saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        reloc_patch,
+        "--section-id",
+        "1",
+        "--section-id",
+        "2",
+        "--max-bytes",
+        "1500",
+        "--continuation",
+        resume_token,
+    )
+    assert stale_proc.returncode == 1 and stale_proc.stdout == b""
+    assert b"Patch digest" in stale_proc.stderr
+    assert b"OLD_01_PAYLOAD" not in stale_proc.stderr
+    assert b"new_01_payload" not in stale_proc.stderr
+
+    # Remove original patch: bytes read fails cleanly, historical metadata stays readable.
+    reloc_patch.unlink()
+    missing_proc = run_proc(
+        "lookup",
+        "--bytes",
+        "--evidence",
+        "--file",
+        reloc_saved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        reloc_patch,
+        "--section-id",
+        "1",
+    )
+    assert missing_proc.returncode == 1 and missing_proc.stdout == b""
+    hist_info = run_proc(
+        "info", "--evidence", "--file", reloc_saved, "--expect-id", sid
+    )
+    assert hist_info.returncode == 0 and not hist_info.stderr
+    assert json.loads(hist_info.stdout)["result"]["patch_verified"] is False
+    hist_inv = run_proc(
+        "lookup",
+        "--evidence",
+        "--file",
+        reloc_saved,
+        "--expect-id",
+        sid,
+        "--inventory",
+    )
+    assert hist_inv.returncode == 0 and not hist_inv.stderr
+    assert len(json.loads(hist_inv.stdout)["result"]["sections"]) == 17

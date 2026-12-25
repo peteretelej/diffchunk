@@ -111,7 +111,7 @@ def test_evidence_discovery_help_and_module_boundary():
             "parser_compatibility": 2,
             "path_semantics": ["git", "literal", "unknown"],
             "git_object_formats": ["sha1", "sha256", "unknown"],
-            "projections": ["inventory", "detail"],
+            "projections": ["inventory", "detail", "bytes"],
         },
     }
     boundary = subprocess.run(
@@ -131,7 +131,7 @@ def test_evidence_discovery_help_and_module_boundary():
     for op, expected_flags in [
         ("info", [b"--evidence"]),
         ("index", [b"--paths", b"--git-object-format"]),
-        ("lookup", [b"--evidence", b"--paths", b"--git-object-format"]),
+        ("lookup", [b"--evidence", b"--paths", b"--git-object-format", b"--bytes"]),
     ]:
         help_run = _run_cli("cli", op, "--help")
         assert help_run.returncode == 0 and help_run.stderr == b""

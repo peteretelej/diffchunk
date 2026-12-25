@@ -182,9 +182,18 @@ class Selection:
 
 
 def normalize_selection(
-    inventory: bool, paths: list[str], section_ids: list[int]
+    inventory: bool,
+    paths: list[str],
+    section_ids: list[int],
+    *,
+    bytes_projection: bool = False,
 ) -> Selection:
-    if inventory == bool(paths or section_ids):
+    if bytes_projection:
+        if inventory or paths or not section_ids:
+            raise ValueError(
+                "--bytes requires one or more --section-id values and cannot be combined with --inventory or --path"
+            )
+    elif inventory == bool(paths or section_ids):
         raise ValueError("Select either --inventory or --path/--section-id")
     if any(not isinstance(path, str) or not path or "\0" in path for path in paths):
         raise ValueError("Paths must be non-empty literal names")
@@ -698,4 +707,292 @@ def lookup_evidence(
         max_bytes,
         lambda pos: len(_encode_cursor(binding, pos, version=EVIDENCE_CURSOR_VERSION)),
         render,
+    )
+
+
+def _encode_bytes_cursor(binding: str, item_index: int, byte_offset: int) -> str:
+    data = canonical_json([EVIDENCE_CURSOR_VERSION, binding, [item_index, byte_offset]])
+    return (
+        base64.urlsafe_b64encode(data).decode("ascii")
+        + "."
+        + hashlib.sha256(data).hexdigest()
+    )
+
+
+def _decode_bytes_cursor(
+    token: str,
+    binding: str,
+    items: list[tuple[str, int]],
+    sections: tuple[SectionEvidence, ...],
+) -> tuple[int, int]:
+    try:
+        encoded, checksum = token.split(".")
+        data = base64.b64decode(encoded, altchars=b"-_", validate=True)
+        if checksum != hashlib.sha256(data).hexdigest():
+            raise ValueError
+        cursor = strict_json(data)
+        if (
+            not isinstance(cursor, list)
+            or len(cursor) != 3
+            or type(cursor[0]) is not int
+            or cursor[0] != EVIDENCE_CURSOR_VERSION
+            or cursor[1] != binding
+            or not isinstance(cursor[2], list)
+            or len(cursor[2]) != 2
+            or type(cursor[2][0]) is not int
+            or type(cursor[2][1]) is not int
+        ):
+            raise ValueError
+        item_index, byte_offset = cursor[2]
+        if (
+            not 0 <= item_index < len(items)
+            or (item_index == 0 and byte_offset == 0)
+            or byte_offset < 0
+        ):
+            raise ValueError
+        kind, sub_index = items[item_index]
+        if kind == "section":
+            section = sections[sub_index]
+            if byte_offset >= section.span.end - section.span.start:
+                raise ValueError
+        elif byte_offset != 0:
+            raise ValueError
+        if token != _encode_bytes_cursor(binding, item_index, byte_offset):
+            raise ValueError
+        return item_index, byte_offset
+    except (ValueError, RecursionError, UnicodeError):
+        raise ValueError("Invalid continuation for this comparison and query") from None
+
+
+def lookup_evidence_bytes(
+    verified: VerifiedEvidence,
+    selection: Selection,
+    *,
+    operation: str = "lookup",
+    response_version: int,
+    text: bool,
+    max_bytes: int,
+    continuation: str | None,
+    encode_response: Callable[[dict[str, Any]], bytes],
+    expected_id: str | None = None,
+) -> bytes:
+    """Deliver bounded original patch byte fragments for selected section IDs."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+    if selection.inventory or selection.paths or not selection.section_ids:
+        raise ValueError(
+            "--bytes requires one or more --section-id values and cannot be combined with --inventory or --path"
+        )
+
+    comparison = verified.comparison
+    facts = comparison.facts
+    snapshot_id = comparison.snapshot_id
+    if expected_id is None or expected_id != snapshot_id:
+        raise ValueError("Expected snapshot ID does not match comparison")
+    if (
+        not verified.patch_verified
+        or verified.patch_bytes is None
+        or verified.evidence is None
+    ):
+        raise ValueError(
+            "Verified original patch bytes are required for bytes projection"
+        )
+    patch_bytes = verified.patch_bytes
+    if (
+        verified.evidence.data is not patch_bytes
+        and verified.evidence.data != patch_bytes
+    ):
+        raise ValueError("Verified patch buffer does not match extracted evidence")
+    if verified.evidence.facts != facts or len(patch_bytes) != facts.patch_length:
+        raise ValueError("Replayed patch facts do not match comparison")
+
+    chosen = select_evidence(facts, selection)
+    gaps = [asdict(gap) for gap in facts.gaps]
+    items: list[tuple[str, int]] = [
+        ("section", index) for index in range(len(chosen.sections))
+    ]
+    items.extend(
+        ("missing_section_id", index)
+        for index in range(len(chosen.missing_section_ids))
+    )
+    items.extend(("omission", index) for index in range(len(chosen.omissions)))
+    items.extend(("gap", index) for index in range(len(gaps)))
+
+    binding = evidence_query_binding(
+        comparison,
+        selection,
+        operation=operation,
+        projection="bytes",
+        response_version=response_version,
+        evidence_version=EVIDENCE_VERSION,
+        text=text,
+        max_bytes=max_bytes,
+        patch_verified=verified.patch_verified,
+        expected_id=expected_id,
+    )
+    start_item, start_offset = (
+        (0, 0)
+        if continuation is None
+        else _decode_bytes_cursor(continuation, binding, items, chosen.sections)
+    )
+    common = {
+        "evidence_version": EVIDENCE_VERSION,
+        "snapshot_id": snapshot_id,
+        "patch_sha256": facts.patch_sha256,
+        "patch_length": facts.patch_length,
+        "patch_verified": verified.patch_verified,
+        "parser_compatibility": facts.parser_compatibility,
+        "provenance": asdict(comparison.provenance),
+        "settings": asdict(facts.settings),
+        "projection": "bytes",
+        "scope": evidence_scope(facts),
+        "totals": {
+            "matched_sections": len(chosen.sections),
+            "requested_section_ids": len(selection.section_ids),
+            "missing_section_ids": len(chosen.missing_section_ids),
+        },
+    }
+    patch_view = memoryview(patch_bytes)
+
+    def _fragment(
+        section: SectionEvidence, byte_offset: int, byte_length: int
+    ) -> dict[str, Any]:
+        total_bytes = section.span.end - section.span.start
+        abs_start = section.span.start + byte_offset
+        encoded = base64.b64encode(
+            patch_view[abs_start : abs_start + byte_length]
+        ).decode("ascii")
+        return {
+            "id": section.id,
+            "start": section.span.start,
+            "total_bytes": total_bytes,
+            "sha256": section.sha256,
+            "kind": section.kind,
+            "coordinate_status": section.coordinate_status,
+            "text_status": section.text_status,
+            "reason": section.reason,
+            "byte_offset": byte_offset,
+            "byte_length": byte_length,
+            "section_final": byte_offset + byte_length == total_bytes,
+            "bytes_base64": encoded,
+        }
+
+    def render(end_item: int, end_offset: int) -> bytes:
+        page_sections: list[dict[str, Any]] = []
+        page_missing_ids: list[int] = []
+        page_omissions: list[dict[str, Any]] = []
+        page_gaps: list[dict[str, Any]] = []
+        for idx in range(start_item, end_item):
+            kind, sub_index = items[idx]
+            if kind == "section":
+                section = chosen.sections[sub_index]
+                off = start_offset if idx == start_item else 0
+                length = (section.span.end - section.span.start) - off
+                page_sections.append(_fragment(section, off, length))
+            elif kind == "missing_section_id":
+                page_missing_ids.append(chosen.missing_section_ids[sub_index])
+            elif kind == "omission":
+                page_omissions.append(chosen.omissions[sub_index])
+            else:
+                page_gaps.append(gaps[sub_index])
+        if end_offset > 0:
+            kind, sub_index = items[end_item]
+            assert kind == "section"
+            section = chosen.sections[sub_index]
+            off = start_offset if end_item == start_item else 0
+            page_sections.append(_fragment(section, off, end_offset - off))
+        complete = end_item == len(items) and end_offset == 0
+        return encode_response(
+            {
+                **common,
+                "sections": page_sections,
+                "missing_section_ids": page_missing_ids,
+                "omissions": page_omissions,
+                "gaps": page_gaps,
+                "delivery_complete": complete,
+                "continuation": None
+                if complete
+                else _encode_bytes_cursor(binding, end_item, end_offset),
+            }
+        )
+
+    # Bound whole-item probing without encoding arbitrarily large remainders.
+    raw_b64_sum = 0
+    min_item_bytes = 0
+    max_whole_end = start_item
+    for idx in range(start_item, len(items)):
+        kind, sub_index = items[idx]
+        if kind == "section":
+            section = chosen.sections[sub_index]
+            off = start_offset if idx == start_item else 0
+            rem = (section.span.end - section.span.start) - off
+            raw_b64_sum += 4 * ((rem + 2) // 3)
+        else:
+            min_item_bytes += 1
+        if raw_b64_sum + min_item_bytes >= max_bytes:
+            break
+        max_whole_end = idx + 1
+
+    best_whole = start_item
+    best_output: bytes | None = None
+    if max_whole_end > start_item:
+        low = start_item
+        high = start_item + 1
+        while True:
+            candidate = render(high, 0)
+            if len(candidate) <= max_bytes:
+                best_whole, best_output, low = high, candidate, high
+                if high == max_whole_end:
+                    break
+                high = min(max_whole_end, start_item + 2 * (high - start_item))
+                continue
+            if max_whole_end == len(items) and high < len(items):
+                remaining_items = len(items) - high
+                cursor_len = len(_encode_bytes_cursor(binding, high, 0))
+                if len(candidate) + remaining_items <= max_bytes + cursor_len:
+                    final = render(len(items), 0)
+                    if len(final) <= max_bytes:
+                        return final
+            while high - low > 1:
+                middle = (low + high) // 2
+                candidate = render(middle, 0)
+                if len(candidate) <= max_bytes:
+                    best_whole, best_output, low = middle, candidate, middle
+                else:
+                    high = middle
+            break
+
+    if best_whole == len(items):
+        assert best_output is not None
+        return best_output
+
+    next_kind, next_sub = items[best_whole]
+    if next_kind == "section":
+        section = chosen.sections[next_sub]
+        sec_offset = start_offset if best_whole == start_item else 0
+        remaining = (section.span.end - section.span.start) - sec_offset
+        if remaining > 1:
+            first_partial = render(best_whole, sec_offset + 1)
+            if len(first_partial) <= max_bytes:
+                best_output = first_partial
+                slack = max_bytes - len(first_partial)
+                low_k = 1
+                high_k = min(remaining - 1, 3 * (slack // 4) + 3)
+                if high_k > low_k:
+                    top = render(best_whole, sec_offset + high_k)
+                    if len(top) <= max_bytes:
+                        return top
+                    while high_k - low_k > 1:
+                        mid_k = (low_k + high_k) // 2
+                        candidate = render(best_whole, sec_offset + mid_k)
+                        if len(candidate) <= max_bytes:
+                            best_output, low_k = candidate, mid_k
+                        else:
+                            high_k = mid_k
+                return best_output
+
+    if best_output is not None:
+        return best_output
+    raise ValueError(
+        "Byte budget cannot fit the next lookup page; increase --max-bytes"
     )

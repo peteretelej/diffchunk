@@ -24,6 +24,7 @@ from .lookup import (
     VerifiedEvidence,
     lookup,
     lookup_evidence,
+    lookup_evidence_bytes,
     normalize_selection,
     parse_provenance,
     read_comparison,
@@ -35,7 +36,7 @@ from .tools import DiffChunkTools, resolve_load_options
 RESPONSE_VERSION = 1
 _EVIDENCE_PATH_SEMANTICS = ("git", "literal", "unknown")
 _EVIDENCE_GIT_OBJECT_FORMATS = ("sha1", "sha256", "unknown")
-_EVIDENCE_PROJECTIONS = ("inventory", "detail")
+_EVIDENCE_PROJECTIONS = ("inventory", "detail", "bytes")
 _OPERATIONS = {
     "info": "Report installed capabilities",
     "summary": "Summarize a patch with the selected load options",
@@ -177,6 +178,11 @@ def _parser() -> argparse.ArgumentParser:
     _add_verification_options(lookup_command)
     lookup_command.add_argument(
         "--inventory", action="store_true", help="List original sections"
+    )
+    lookup_command.add_argument(
+        "--bytes",
+        action="store_true",
+        help="Deliver bounded original patch bytes for selected section IDs",
     )
     lookup_command.add_argument(
         "--path", action="append", default=[], help="Exact old or new path (repeatable)"
@@ -322,6 +328,37 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
             )
         if args.git_object_format is not None and args.paths is None:
             raise ValueError("--git-object-format requires --paths")
+        if args.bytes:
+            if args.paths is None:
+                raise ValueError(
+                    "--bytes with --patch requires --paths git|literal|unknown"
+                )
+            if args.verify_patch is not None:
+                raise ValueError(
+                    "--verify-patch requires --file; direct --patch input is already the original"
+                )
+            if args.expect_id is None or not args.expect_id.strip():
+                raise ValueError("--bytes requires --expect-id")
+            selection = normalize_selection(
+                args.inventory,
+                args.path,
+                args.section_id,
+                bytes_projection=True,
+            )
+            verified = _prepare_evidence(args, expected_id=args.expect_id)
+            return lookup_evidence_bytes(
+                verified,
+                selection,
+                operation=args.operation,
+                response_version=RESPONSE_VERSION,
+                text=args.text,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
         if args.paths is not None:
             if args.verify_patch is not None:
                 raise ValueError(
@@ -359,6 +396,38 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
             )
         ):
             raise ValueError("Preparation options require --patch")
+        if args.bytes:
+            if not args.evidence:
+                raise ValueError("--bytes with --file requires --evidence")
+            if args.expect_id is None or not args.expect_id.strip():
+                raise ValueError("--bytes requires --expect-id")
+            if args.verify_patch is None:
+                raise ValueError("--bytes with --file requires --verify-patch")
+            selection = normalize_selection(
+                args.inventory,
+                args.path,
+                args.section_id,
+                bytes_projection=True,
+            )
+            verified = read_saved_evidence(
+                args.file,
+                args.expect_id,
+                args.verify_patch,
+                require_body=True,
+            )
+            return lookup_evidence_bytes(
+                verified,
+                selection,
+                operation=args.operation,
+                response_version=RESPONSE_VERSION,
+                text=args.text,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
         selection = normalize_selection(args.inventory, args.path, args.section_id)
         if args.evidence:
             verified = read_saved_evidence(args.file, args.expect_id, args.verify_patch)

@@ -133,9 +133,11 @@ diffchunk-mcp cli index --patch changes.diff --out evidence.json --paths git --g
 diffchunk-mcp cli info --evidence --file evidence.json
 diffchunk-mcp cli lookup --patch changes.diff --paths git --inventory
 diffchunk-mcp cli lookup --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --path new.py
+diffchunk-mcp cli lookup --bytes --patch changes.diff --paths git --expect-id SNAPSHOT_ID --section-id 1
+diffchunk-mcp cli lookup --bytes --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --section-id 1 --section-id 3
 ```
 
-`cli info --evidence` reports `evidence_version` (currently `1`), `parser_compatibility` (`2`), `readable_formats` (`[2]`), `writable_formats` (`[2]`), supported `path_semantics` (`git`, `literal`, `unknown`), `git_object_formats` (`sha1`, `sha256`, `unknown`) and `projections` (`inventory`, `detail`).
+`cli info --evidence` reports `evidence_version` (currently `1`), `parser_compatibility` (`2`), `readable_formats` (`[2]`), `writable_formats` (`[2]`), supported `path_semantics` (`git`, `literal`, `unknown`), `git_object_formats` (`sha1`, `sha256`, `unknown`) and `projections` (`inventory`, `detail`, `bytes`).
 
 For `cli index --patch P --out F` and direct `cli lookup --patch P`, `--paths git|literal|unknown` selects evidence preparation (format 2 and parser compatibility 2). Optional `--git-object-format sha1|sha256` requires `--paths`; omitting it records `unknown`. Omitting `--paths` keeps legacy format 1 behavior. Existing `--encoding` and provenance options (`--repository`, `--old-revision`, `--new-revision`, `--comparison-settings`) work unchanged, and provenance never drives path or object-format interpretation. Identical patch bytes prepared under different path semantics, Git object formats or decoding policies always produce distinct version 2 logical snapshot IDs, even when resolved path names coincide.
 
@@ -145,6 +147,7 @@ Verification boundaries are distinct:
 
 - Historical saved reads without `--verify-patch` inspect metadata without reading the original patch and report `patch_verified: false`.
 - Metadata-only `cli info --evidence --file F --verify-patch P` and `cli lookup --evidence --file F --verify-patch P` read and hash `P` once (including on resumed pages) to check the raw patch length and SHA-256 digest only. Their `patch_verified: true` does not prove fact derivation from `P`.
+- Body-dependent `cli lookup --bytes` requires `--expect-id`, one or more positive `--section-id` values, and original patch bytes on every call (direct `--patch P --paths ...` with matching preparation settings, or saved `--evidence --file F --verify-patch P`). Saved `--bytes` reads verify the raw patch digest once on that single buffer, replay extraction using the recorded codec and framing without rerunning encoding detection, and reject any difference between stored and rederived facts before slicing.
 - `--expect-id` is an independent constraint pinning the caller-known logical snapshot identity (binding raw digest, length, settings, provenance, ordered sections and gaps).
 - Neither file checksums nor caller-supplied provenance authenticate data or verify repository revisions.
 
@@ -158,5 +161,20 @@ Evidence responses keep three completeness concepts separate:
 - `delivery_complete` reports pagination status only and becomes `true` on the final page (with `continuation: null`) even when `scope.complete` is `false`.
 
 Evidence lookup pages matched records in patch order, then `missing_paths`, `uncertain_paths` and `missing_section_ids` in normalized request order, then `omissions` and classified `gaps` in original order. Version 2 continuation tokens bind operation, projection, response/evidence/parser contracts, snapshot ID, effective settings, normalized selection, expected-ID constraint, verification state, text mode, byte budget and position. Legacy version 1 tokens remain valid only on legacy queries.
+
+### Bounded original section bytes and reassembly
+
+`cli lookup --bytes` delivers only the exact original bytes of selected sections (`projection: "bytes"`), excluding unrequested bodies, BOMs, preambles, mail signatures and unassigned gaps. It rejects `--inventory`, `--path`, missing `--expect-id`, missing original bytes, legacy format 1 files and saved preparation overrides. Duplicate `--section-id` values are deduplicated in first-occurrence order; matched sections are emitted in patch order, followed by `missing_section_ids` in normalized request order, then `omissions` and `gaps` in original order. Bounded unsupported sections (such as gitlinks, unconfirmed empty files or explicit UTF-8 undecodable hunks) still deliver their exact original bytes along with their `kind`, `coordinate_status`, `text_status` and `reason`, and stay visible in `omissions` and `scope`.
+
+Each entry in `sections` is a contiguous fragment carrying `id`, original patch byte `start`, complete section `total_bytes`, complete section `sha256`, `kind`, `coordinate_status`, `text_status`, `reason`, section-relative `byte_offset`, decoded `byte_length`, per-section finality (`section_final`) and standard Base64 (`bytes_base64`). Raw bytes are split before Base64 encoding so even a single long line or multibyte code unit can span pages within `--max-bytes` (which counts the complete UTF-8 response, including Base64 expansion, envelope, continuation token, `--text` indentation and final newline).
+
+To reassemble sections safely across pages:
+
+1. Retain the expected `snapshot_id` from discovery or indexing and pass `--expect-id` on every call.
+2. Repeat every query constraint verbatim on each `--continuation` call: the exact source (`--patch` plus preparation settings, or `--evidence --file` plus `--verify-patch`), `--section-id` set, `--max-bytes` and `--text` mode. Reject any response whose `snapshot_id`, `patch_sha256`, `patch_verified` or per-section metadata (`start`, `total_bytes`, `sha256`) changes across pages.
+3. Base64-decode each fragment's `bytes_base64` independently and verify that `len(decoded) == byte_length` and `byte_length > 0`.
+4. For each section ID, require the first fragment to start at `byte_offset == 0` and each subsequent fragment to start at the exact cumulative decoded byte count (rejecting any offset gap, overlap or fragment after `section_final: true`).
+5. Once `section_final` is `true`, verify that the concatenated byte length equals `total_bytes` and its SHA-256 matches `sha256`.
+6. Keep three completion flags distinct: `section_final` marks the last byte of one section (more missing IDs, omissions or gaps may still follow on subsequent pages); `delivery_complete: true` (with `continuation: null`) marks the end of pagination for this query; `scope.extraction_complete` and `scope.complete` describe coverage of the whole patch and can remain `false` even after `delivery_complete` is `true`.
 
 Saved format 2 files use the same canonical UTF-8 JSON, integrity checksum, no-replacement hard-link publication and `info --evidence --file` recovery model as format 1. They contain only validated metadata and caller provenance, never patch bodies, source text or filesystem locations, and can be relocated freely after preparation. Older readers (such as Diffchunk 1.1.0) lack `--evidence` and `--paths` and reject format 2 files. Diffchunk never rewrites or silently migrates saved comparisons; keep the original patch to prepare a fresh comparison when switching formats or interpretations, and manage file retention and removal in the calling workflow.
