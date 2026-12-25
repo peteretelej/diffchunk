@@ -25,20 +25,34 @@ Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and add di
 }
 ```
 
-In a Git repository, ask your assistant to review your branch.
+Ask your assistant to review a pull request.
 
-> Use diffchunk to compare my branch with main. Which changes might break existing API clients?
+> Review this PR against main.
 
-Your assistant runs Git to create a diff and passes its absolute path to diffchunk.
+Your assistant can create the diff with Git and use diffchunk to read it one file at a time.
 By default, diffchunk [skips generated files and trivial changes](docs/mcp.md#filter-changes).
 
 Prefer the terminal? See the [command-line guide](docs/cli.md).
 
 ## Examples
 
-- "Create a diff of my uncommitted changes and review it."
-- "Use diffchunk to show me all database migrations that need to be run."
-- "Use diffchunk to analyze the diff at /tmp/changes.diff and find any bugs."
+`diffchunk` helps your AI assistant work with large Git diffs and changesets. It automatically splits diffs into smaller chunks, indexes them by file and estimates their token counts. Your assistant can then explore thousands of lines of changes without having to fit them all into its context window.
+
+**Preparing a release**
+
+> Review all changes since our last release. Put together a changelog, identify breaking changes and flag anything that needs special attention during deployment.
+
+**Understanding a codebase**
+
+> Review everything that's gone into this repo over the last three months. Group related changes together and walk me through how the project has evolved.
+
+**Picking up where you left off**
+
+> I've been away for two weeks. Catch me up on everything that's changed in this repo, particularly anything that affects the authentication work I'm doing.
+
+**Reviewing a refactor**
+
+> Go through this entire refactor and separate the mechanical changes from actual changes in behavior. Show me anything that might have changed unintentionally.
 
 ## Documentation
 
