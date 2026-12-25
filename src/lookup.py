@@ -10,10 +10,23 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .comparison import ComparisonFacts, SectionFacts, extract_comparison
+from .comparison import (
+    ComparisonEvidence,
+    ComparisonFacts,
+    EvidenceFacts,
+    GitObjectFormat,
+    PathSemantics,
+    SectionEvidence,
+    SectionFacts,
+    extract_comparison,
+    extract_evidence,
+)
 
 IDENTITY_VERSION = 1
 CURSOR_VERSION = 1
+EVIDENCE_VERSION = 1
+EVIDENCE_IDENTITY_VERSION = 2
+EVIDENCE_CURSOR_VERSION = 2
 
 
 def canonical_json(value: Any) -> bytes:
@@ -104,6 +117,52 @@ def read_comparison(path: str, encoding: str, provenance: Provenance) -> Compari
     return Comparison(extract_comparison(read_local_bytes(path), encoding), provenance)
 
 
+@dataclass(frozen=True)
+class EvidenceComparison:
+    facts: EvidenceFacts
+    provenance: Provenance
+
+    @property
+    def snapshot_id(self) -> str:
+        return _digest(
+            {
+                "domain": "diffchunk-evidence",
+                "identity_version": EVIDENCE_IDENTITY_VERSION,
+                "facts": asdict(self.facts),
+                "provenance": asdict(self.provenance),
+            }
+        )
+
+
+@dataclass(frozen=True)
+class VerifiedEvidence:
+    comparison: EvidenceComparison
+    patch_verified: bool
+    patch_bytes: bytes | None = None
+    evidence: ComparisonEvidence | None = None
+
+
+def read_evidence(
+    path: str,
+    encoding: str,
+    paths: PathSemantics,
+    git_object_format: GitObjectFormat,
+    provenance: Provenance,
+    expected_id: str | None = None,
+) -> VerifiedEvidence:
+    data = read_local_bytes(path)
+    extracted = extract_evidence(data, encoding, paths, git_object_format)
+    comparison = EvidenceComparison(extracted.facts, provenance)
+    if expected_id is not None and expected_id != comparison.snapshot_id:
+        raise ValueError("Expected snapshot ID does not match comparison")
+    return VerifiedEvidence(
+        comparison=comparison,
+        patch_verified=True,
+        patch_bytes=data,
+        evidence=extracted,
+    )
+
+
 def read_local_bytes(path: str) -> bytes:
     if not path.strip():
         raise ValueError("File path must be non-empty")
@@ -136,8 +195,10 @@ def normalize_selection(
     )
 
 
-def _encode_cursor(binding: str, position: int) -> str:
-    data = canonical_json([CURSOR_VERSION, binding, position])
+def _encode_cursor(
+    binding: str, position: int, *, version: int = CURSOR_VERSION
+) -> str:
+    data = canonical_json([version, binding, position])
     return (
         base64.urlsafe_b64encode(data).decode("ascii")
         + "."
@@ -145,7 +206,9 @@ def _encode_cursor(binding: str, position: int) -> str:
     )
 
 
-def _decode_cursor(token: str, binding: str, length: int) -> int:
+def _decode_cursor(
+    token: str, binding: str, length: int, *, version: int = CURSOR_VERSION
+) -> int:
     try:
         encoded, checksum = token.split(".")
         data = base64.b64decode(encoded, altchars=b"-_", validate=True)
@@ -156,16 +219,62 @@ def _decode_cursor(token: str, binding: str, length: int) -> int:
             not isinstance(cursor, list)
             or len(cursor) != 3
             or type(cursor[0]) is not int
-            or cursor[0] != CURSOR_VERSION
+            or cursor[0] != version
             or cursor[1] != binding
             or type(cursor[2]) is not int
             or not 0 < cursor[2] < length
-            or token != _encode_cursor(binding, cursor[2])
+            or token != _encode_cursor(binding, cursor[2], version=version)
         ):
             raise ValueError
         return cursor[2]
     except (ValueError, RecursionError, UnicodeError):
         raise ValueError("Invalid continuation for this comparison and query") from None
+
+
+def _paginate_units(
+    start: int,
+    total_units: int,
+    max_bytes: int,
+    cursor_length: Callable[[int], int],
+    render: Callable[[int], bytes],
+) -> bytes:
+    # Probe geometrically, then bisect the last interval. The final page may be
+    # shorter than a partial page because it has no continuation token.
+    if start == total_units:
+        output = render(start)
+        if len(output) <= max_bytes:
+            return output
+    else:
+        low = start
+        high = start + 1
+        best = None
+        while True:
+            candidate = render(high)
+            if len(candidate) > max_bytes:
+                break
+            best, low = candidate, high
+            if high == total_units:
+                return candidate
+            high = min(total_units, start + 2 * (high - start))
+        # Finishing saves at most the ASCII cursor length. Each further unit
+        # adds at least one JSON byte, even when section_final becomes true.
+        remaining = total_units - high
+        if remaining and len(candidate) + remaining <= max_bytes + cursor_length(high):
+            final = render(total_units)
+            if len(final) <= max_bytes:
+                return final
+        while high - low > 1:
+            middle = (low + high) // 2
+            candidate = render(middle)
+            if len(candidate) <= max_bytes:
+                best, low = candidate, middle
+            else:
+                high = middle
+        if best is not None:
+            return best
+    raise ValueError(
+        "Byte budget cannot fit the next lookup page; increase --max-bytes"
+    )
 
 
 def _section_metadata(section: SectionFacts) -> dict[str, Any]:
@@ -304,42 +413,289 @@ def lookup(
             }
         )
 
-    # Probe geometrically, then bisect the last interval. The final page may be
-    # shorter than a partial page because it has no continuation token.
-    if start == len(units):
-        output = render(start)
-        if len(output) <= max_bytes:
-            return output
-    else:
-        low = start
-        high = start + 1
-        best = None
-        while True:
-            candidate = render(high)
-            if len(candidate) > max_bytes:
-                break
-            best, low = candidate, high
-            if high == len(units):
-                return candidate
-            high = min(len(units), start + 2 * (high - start))
-        # Finishing saves at most the ASCII cursor length. Each further unit
-        # adds at least one JSON byte, even when section_final becomes true.
-        remaining = len(units) - high
-        if remaining and len(candidate) + remaining <= max_bytes + len(
-            _encode_cursor(binding, high)
-        ):
-            final = render(len(units))
-            if len(final) <= max_bytes:
-                return final
-        while high - low > 1:
-            middle = (low + high) // 2
-            candidate = render(middle)
-            if len(candidate) <= max_bytes:
-                best, low = candidate, middle
+    return _paginate_units(
+        start,
+        len(units),
+        max_bytes,
+        lambda pos: len(_encode_cursor(binding, pos)),
+        render,
+    )
+
+
+def evidence_scope(facts: EvidenceFacts) -> dict[str, Any]:
+    excluded_gaps = sum(gap.kind != "unassigned" for gap in facts.gaps)
+    unassigned_gaps = len(facts.gaps) - excluded_gaps
+    unresolved_sides = sum(
+        side.status == "unresolved"
+        for section in facts.sections
+        for side in (section.old, section.new)
+    )
+    return {
+        "sections": len(facts.sections),
+        "omissions": facts.omissions,
+        "unresolved_sides": unresolved_sides,
+        "excluded_gaps": excluded_gaps,
+        "unassigned_gaps": unassigned_gaps,
+        "extraction_complete": facts.extraction_complete,
+        "paths_complete": facts.paths_complete,
+        "bytes_complete": facts.bytes_complete,
+        "complete": facts.complete,
+    }
+
+
+@dataclass(frozen=True)
+class EvidenceSelection:
+    sections: tuple[SectionEvidence, ...]
+    missing_paths: tuple[str, ...]
+    uncertain_paths: tuple[dict[str, Any], ...]
+    missing_section_ids: tuple[int, ...]
+    omissions: tuple[dict[str, Any], ...]
+
+
+def select_evidence(facts: EvidenceFacts, selection: Selection) -> EvidenceSelection:
+    paths = set(selection.paths)
+    ids = set(selection.section_ids)
+    matched_counts: dict[str, int] = {path: 0 for path in selection.paths}
+    found_ids: set[int] = set()
+    selected: list[SectionEvidence] = []
+    omissions: list[dict[str, Any]] = []
+    unresolved_sections = 0
+    unresolved_sides = 0
+
+    for section in facts.sections:
+        resolved_names = {
+            side.path
+            for side in (section.old, section.new)
+            if side.status == "resolved" and side.path is not None
+        }
+        section_unresolved = sum(
+            side.status == "unresolved" for side in (section.old, section.new)
+        )
+        if section_unresolved:
+            unresolved_sections += 1
+            unresolved_sides += section_unresolved
+        matched_here = resolved_names & paths
+        for name in matched_here:
+            matched_counts[name] += 1
+        if selection.inventory or section.id in ids or matched_here:
+            selected.append(section)
+            found_ids.add(section.id)
+        if section.kind == "unsupported":
+            omissions.append({"section_id": section.id, "reason": section.reason})
+
+    missing_paths: list[str] = []
+    uncertain_paths: list[dict[str, Any]] = []
+    for path in selection.paths:
+        if unresolved_sides:
+            uncertain_paths.append(
+                {
+                    "path": path,
+                    "matched_sections": matched_counts[path],
+                    "unresolved_sections": unresolved_sections,
+                    "unresolved_sides": unresolved_sides,
+                }
+            )
+        elif matched_counts[path] == 0:
+            missing_paths.append(path)
+    missing_ids = [id_ for id_ in selection.section_ids if id_ not in found_ids]
+    return EvidenceSelection(
+        tuple(selected),
+        tuple(missing_paths),
+        tuple(uncertain_paths),
+        tuple(missing_ids),
+        tuple(omissions),
+    )
+
+
+def evidence_query_binding(
+    comparison: EvidenceComparison,
+    selection: Selection,
+    *,
+    operation: str,
+    projection: str,
+    response_version: int,
+    evidence_version: int,
+    text: bool,
+    max_bytes: int,
+    patch_verified: bool,
+    expected_id: str | None,
+) -> str:
+    return _digest(
+        {
+            "binding_version": EVIDENCE_CURSOR_VERSION,
+            "operation": operation,
+            "projection": projection,
+            "response_version": response_version,
+            "evidence_version": evidence_version,
+            "parser_compatibility": comparison.facts.parser_compatibility,
+            "snapshot_id": comparison.snapshot_id,
+            "settings": asdict(comparison.facts.settings),
+            "selection": asdict(selection),
+            "expected_id": expected_id,
+            "patch_verified": patch_verified,
+            "text": text,
+            "max_bytes": max_bytes,
+        }
+    )
+
+
+def _evidence_section_metadata(section: SectionEvidence) -> dict[str, Any]:
+    return {
+        "id": section.id,
+        "span": asdict(section.span),
+        "sha256": section.sha256,
+        "kind": section.kind,
+        "change_kind": section.change_kind,
+        "old": asdict(section.old),
+        "new": asdict(section.new),
+        "old_mode": section.old_mode,
+        "new_mode": section.new_mode,
+        "binary": section.binary,
+        "old_label": asdict(section.old_label)
+        if section.old_label is not None
+        else None,
+        "new_label": asdict(section.new_label)
+        if section.new_label is not None
+        else None,
+        "coordinate_status": section.coordinate_status,
+        "text_status": section.text_status,
+        "reason": section.reason,
+    }
+
+
+def lookup_evidence(
+    verified: VerifiedEvidence,
+    selection: Selection,
+    *,
+    operation: str = "lookup",
+    response_version: int,
+    text: bool,
+    max_bytes: int,
+    continuation: str | None,
+    encode_response: Callable[[dict[str, Any]], bytes],
+    expected_id: str | None = None,
+) -> bytes:
+    """Deliver a paged version-2 evidence inventory or detail response."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+
+    comparison = verified.comparison
+    facts = comparison.facts
+    snapshot_id = comparison.snapshot_id
+    projection = "inventory" if selection.inventory else "detail"
+    chosen = select_evidence(facts, selection)
+    gaps = [asdict(gap) for gap in facts.gaps]
+
+    units: list[tuple[str, int, int]] = []
+    for index, section in enumerate(chosen.sections):
+        count = 1 if selection.inventory or not section.edits else len(section.edits)
+        units.extend(("section", index, offset) for offset in range(count))
+    units.extend(
+        ("missing_path", index, 0) for index in range(len(chosen.missing_paths))
+    )
+    units.extend(
+        ("uncertain_path", index, 0) for index in range(len(chosen.uncertain_paths))
+    )
+    units.extend(
+        ("missing_section_id", index, 0)
+        for index in range(len(chosen.missing_section_ids))
+    )
+    units.extend(("omission", index, 0) for index in range(len(chosen.omissions)))
+    units.extend(("gap", index, 0) for index in range(len(gaps)))
+
+    binding = evidence_query_binding(
+        comparison,
+        selection,
+        operation=operation,
+        projection=projection,
+        response_version=response_version,
+        evidence_version=EVIDENCE_VERSION,
+        text=text,
+        max_bytes=max_bytes,
+        patch_verified=verified.patch_verified,
+        expected_id=expected_id,
+    )
+    start = (
+        0
+        if continuation is None
+        else _decode_cursor(
+            continuation, binding, len(units), version=EVIDENCE_CURSOR_VERSION
+        )
+    )
+    common = {
+        "evidence_version": EVIDENCE_VERSION,
+        "snapshot_id": snapshot_id,
+        "patch_sha256": facts.patch_sha256,
+        "patch_length": facts.patch_length,
+        "patch_verified": verified.patch_verified,
+        "parser_compatibility": facts.parser_compatibility,
+        "provenance": asdict(comparison.provenance),
+        "settings": asdict(facts.settings),
+        "projection": projection,
+        "scope": evidence_scope(facts),
+        "totals": {
+            "matched_sections": len(chosen.sections),
+            "requested_paths": len(selection.paths),
+            "requested_section_ids": len(selection.section_ids),
+            "missing_paths": len(chosen.missing_paths),
+            "uncertain_paths": len(chosen.uncertain_paths),
+            "missing_section_ids": len(chosen.missing_section_ids),
+        },
+    }
+
+    def render(end: int) -> bytes:
+        sections: list[dict[str, Any]] = []
+        page_missing_paths: list[str] = []
+        page_uncertain_paths: list[dict[str, Any]] = []
+        page_missing_ids: list[int] = []
+        page_omissions: list[dict[str, Any]] = []
+        page_gaps: list[dict[str, Any]] = []
+        for kind, index, offset in units[start:end]:
+            if kind == "missing_path":
+                page_missing_paths.append(chosen.missing_paths[index])
+            elif kind == "uncertain_path":
+                page_uncertain_paths.append(chosen.uncertain_paths[index])
+            elif kind == "missing_section_id":
+                page_missing_ids.append(chosen.missing_section_ids[index])
+            elif kind == "omission":
+                page_omissions.append(chosen.omissions[index])
+            elif kind == "gap":
+                page_gaps.append(gaps[index])
             else:
-                high = middle
-        if best is not None:
-            return best
-    raise ValueError(
-        "Byte budget cannot fit the next lookup page; increase --max-bytes"
+                section = chosen.sections[index]
+                if not sections or sections[-1]["id"] != section.id:
+                    record = _evidence_section_metadata(section)
+                    if not selection.inventory:
+                        record.update(
+                            edits=None if section.edits is None else [],
+                            edit_offset=offset,
+                            section_final=not section.edits,
+                        )
+                    sections.append(record)
+                if not selection.inventory and section.edits:
+                    sections[-1]["edits"].append(asdict(section.edits[offset]))
+                    sections[-1]["section_final"] = offset + 1 == len(section.edits)
+        complete = end == len(units)
+        return encode_response(
+            {
+                **common,
+                "sections": sections,
+                "missing_paths": page_missing_paths,
+                "uncertain_paths": page_uncertain_paths,
+                "missing_section_ids": page_missing_ids,
+                "omissions": page_omissions,
+                "gaps": page_gaps,
+                "delivery_complete": complete,
+                "continuation": None
+                if complete
+                else _encode_cursor(binding, end, version=EVIDENCE_CURSOR_VERSION),
+            }
+        )
+
+    return _paginate_units(
+        start,
+        len(units),
+        max_bytes,
+        lambda pos: len(_encode_cursor(binding, pos, version=EVIDENCE_CURSOR_VERSION)),
+        render,
     )

@@ -94,6 +94,72 @@ def test_one_shot_info_and_module_boundary():
     assert boundary.stderr == b""
 
 
+def test_evidence_discovery_help_and_module_boundary():
+    run = _run_cli("cli", "info", "--evidence")
+    assert run.returncode == 0 and run.stderr == b""
+    assert run.stdout.endswith(b"\n") and run.stdout.count(b"\n") == 1
+    assert json.loads(run.stdout) == {
+        "response_version": 1,
+        "operation": "info",
+        "result": {
+            "package_version": version("diffchunk"),
+            "operations": ["info", "index", "lookup"],
+            "response_version": 1,
+            "evidence_version": 1,
+            "readable_formats": [2],
+            "writable_formats": [2],
+            "parser_compatibility": 2,
+            "path_semantics": ["git", "literal", "unknown"],
+            "git_object_formats": ["sha1", "sha256", "unknown"],
+            "projections": ["inventory", "detail"],
+        },
+    }
+    boundary = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from src.main import main; sys.argv = ['diffchunk-mcp', 'cli', 'info', '--evidence']; assert main() == 0; assert 'src.server' not in sys.modules",
+        ],
+        cwd=ROOT,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert boundary.returncode == 0, boundary.stderr
+    assert boundary.stderr == b""
+    for op, expected_flags in [
+        ("info", [b"--evidence"]),
+        ("index", [b"--paths", b"--git-object-format"]),
+        ("lookup", [b"--evidence", b"--paths", b"--git-object-format"]),
+    ]:
+        help_run = _run_cli("cli", op, "--help")
+        assert help_run.returncode == 0 and help_run.stderr == b""
+        for flag in expected_flags:
+            assert flag in help_run.stdout, (op, flag)
+    for bad in [
+        ["cli", "info", "--evid"],
+        ["cli", "index", "--patch", "p", "--out", "o", "--pa", "git"],
+        ["cli", "index", "--patch", "p", "--out", "o", "--paths", "invalid"],
+        [
+            "cli",
+            "index",
+            "--patch",
+            "p",
+            "--out",
+            "o",
+            "--paths",
+            "git",
+            "--git-object-format",
+            "unknown",
+        ],
+        ["cli", "lookup", "--patch", "p", "--paths", "invalid", "--inventory"],
+    ]:
+        usage = _run_cli(*bad)
+        assert usage.returncode == 2 and usage.stdout == b""
+        assert b"error:" in usage.stderr and b"Server ready" not in usage.stderr
+
+
 @pytest.mark.parametrize(
     "args",
     [

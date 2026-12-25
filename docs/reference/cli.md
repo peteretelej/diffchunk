@@ -104,5 +104,7 @@ Before using a saved comparison, check these fields in `result`.
 | `writable_formats` | Includes 1 if you need to create a comparison |
 | `readable_formats` | Includes 1 if you need to open a comparison |
 
+For opt-in format 2 patch evidence capabilities (`evidence_version`, `parser_compatibility: 2`, `path_semantics`, `git_object_formats` and `projections`), run `diffchunk-mcp cli info --evidence`. See [versioned patch evidence](lookup.md#versioned-patch-evidence).
+
 When launching from another process, use the full path to the executable, close standard input, capture both output streams and set a timeout.
 Treat timeouts and unexpected responses as failures. You can still use a working MCP client to read the original patch.

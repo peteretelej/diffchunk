@@ -7,19 +7,35 @@ import sys
 from importlib.metadata import version
 from typing import Any
 
-from .comparison import PARSER_COMPATIBILITY
-from .index import FORMAT_VERSION, inspect_saved, publish, read_saved
+from .comparison import EVIDENCE_PARSER_COMPATIBILITY, PARSER_COMPATIBILITY
+from .index import (
+    EVIDENCE_FORMAT_VERSION,
+    FORMAT_VERSION,
+    inspect_saved,
+    inspect_saved_evidence,
+    publish,
+    publish_evidence,
+    read_saved,
+    read_saved_evidence,
+)
 from .lookup import (
+    EVIDENCE_VERSION,
     Comparison,
+    VerifiedEvidence,
     lookup,
+    lookup_evidence,
     normalize_selection,
     parse_provenance,
     read_comparison,
+    read_evidence,
 )
 from .models import FormatMode
 from .tools import DiffChunkTools, resolve_load_options
 
 RESPONSE_VERSION = 1
+_EVIDENCE_PATH_SEMANTICS = ("git", "literal", "unknown")
+_EVIDENCE_GIT_OBJECT_FORMATS = ("sha1", "sha256", "unknown")
+_EVIDENCE_PROJECTIONS = ("inventory", "detail")
 _OPERATIONS = {
     "info": "Report installed capabilities",
     "summary": "Summarize a patch with the selected load options",
@@ -39,6 +55,19 @@ def _add_preparation_options(command: argparse.ArgumentParser) -> None:
     command.add_argument("--old-revision", help="Caller-supplied old revision")
     command.add_argument("--new-revision", help="Caller-supplied new revision")
     command.add_argument("--comparison-settings", help="Caller-supplied JSON object")
+
+
+def _add_evidence_preparation_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--paths",
+        choices=_EVIDENCE_PATH_SEMANTICS,
+        help="Declared patch path semantics for evidence mode",
+    )
+    command.add_argument(
+        "--git-object-format",
+        choices=("sha1", "sha256"),
+        help="Declared Git object format for evidence mode (requires --paths)",
+    )
 
 
 def _add_verification_options(command: argparse.ArgumentParser) -> None:
@@ -122,17 +151,29 @@ def _parser() -> argparse.ArgumentParser:
         help="Files payload byte limit (default 20000)",
     )
     info = commands["info"]
+    info.add_argument(
+        "--evidence",
+        action="store_true",
+        help="Report evidence capabilities or inspect saved format 2 evidence",
+    )
     info.add_argument("--file", help="Inspect a saved comparison file")
     _add_verification_options(info)
     index = commands["index"]
     index.add_argument("--patch", required=True, help="Local patch file path")
     index.add_argument("--out", required=True, help="New comparison file path")
     _add_preparation_options(index)
+    _add_evidence_preparation_options(index)
     lookup_command = commands["lookup"]
     source = lookup_command.add_mutually_exclusive_group(required=True)
     source.add_argument("--patch", help="Local patch file path")
     source.add_argument("--file", help="Saved comparison file path")
+    lookup_command.add_argument(
+        "--evidence",
+        action="store_true",
+        help="Query a saved format 2 evidence comparison",
+    )
     _add_preparation_options(lookup_command)
+    _add_evidence_preparation_options(lookup_command)
     _add_verification_options(lookup_command)
     lookup_command.add_argument(
         "--inventory", action="store_true", help="List original sections"
@@ -207,6 +248,21 @@ def _info() -> dict[str, Any]:
     }
 
 
+def _evidence_info() -> dict[str, Any]:
+    return {
+        "package_version": version("diffchunk"),
+        "operations": ["info", "index", "lookup"],
+        "response_version": RESPONSE_VERSION,
+        "evidence_version": EVIDENCE_VERSION,
+        "readable_formats": [EVIDENCE_FORMAT_VERSION],
+        "writable_formats": [EVIDENCE_FORMAT_VERSION],
+        "parser_compatibility": EVIDENCE_PARSER_COMPATIBILITY,
+        "path_semantics": list(_EVIDENCE_PATH_SEMANTICS),
+        "git_object_formats": list(_EVIDENCE_GIT_OBJECT_FORMATS),
+        "projections": list(_EVIDENCE_PROJECTIONS),
+    }
+
+
 def _encode_response(operation: str, result: Any, text: bool) -> bytes:
     if text and isinstance(result, str):
         output = result
@@ -233,6 +289,22 @@ def _prepare(args: argparse.Namespace) -> Comparison:
     )
 
 
+def _prepare_evidence(
+    args: argparse.Namespace, expected_id: str | None = None
+) -> VerifiedEvidence:
+    provenance = parse_provenance(
+        args.repository, args.old_revision, args.new_revision, args.comparison_settings
+    )
+    return read_evidence(
+        args.patch,
+        args.encoding if args.encoding is not None else "auto",
+        args.paths,
+        args.git_object_format if args.git_object_format is not None else "unknown",
+        provenance,
+        expected_id=expected_id,
+    )
+
+
 def _saved(args: argparse.Namespace) -> Comparison:
     return read_saved(args.file, args.expect_id, args.verify_patch)
 
@@ -243,8 +315,34 @@ def _reject_verification(args: argparse.Namespace) -> None:
 
 
 def _lookup_response(args: argparse.Namespace) -> bytes:
-    selection = normalize_selection(args.inventory, args.path, args.section_id)
     if args.file is None:
+        if args.evidence:
+            raise ValueError(
+                "--evidence requires --file; use --paths git|literal|unknown with --patch"
+            )
+        if args.git_object_format is not None and args.paths is None:
+            raise ValueError("--git-object-format requires --paths")
+        if args.paths is not None:
+            if args.verify_patch is not None:
+                raise ValueError(
+                    "--verify-patch requires --file; direct --patch input is already the original"
+                )
+            selection = normalize_selection(args.inventory, args.path, args.section_id)
+            verified = _prepare_evidence(args, expected_id=args.expect_id)
+            return lookup_evidence(
+                verified,
+                selection,
+                operation=args.operation,
+                response_version=RESPONSE_VERSION,
+                text=args.text,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
+        selection = normalize_selection(args.inventory, args.path, args.section_id)
         _reject_verification(args)
         comparison = _prepare(args)
     else:
@@ -256,9 +354,27 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
                 "old_revision",
                 "new_revision",
                 "comparison_settings",
+                "paths",
+                "git_object_format",
             )
         ):
             raise ValueError("Preparation options require --patch")
+        selection = normalize_selection(args.inventory, args.path, args.section_id)
+        if args.evidence:
+            verified = read_saved_evidence(args.file, args.expect_id, args.verify_patch)
+            return lookup_evidence(
+                verified,
+                selection,
+                operation=args.operation,
+                response_version=RESPONSE_VERSION,
+                text=args.text,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
         comparison = _saved(args)
     return lookup(
         comparison,
@@ -289,11 +405,24 @@ def main(argv: list[str]) -> int:
             if args.operation == "info":
                 if args.file is None:
                     _reject_verification(args)
-                    result = _info()
+                    result = _evidence_info() if args.evidence else _info()
+                elif args.evidence:
+                    result = inspect_saved_evidence(
+                        read_saved_evidence(
+                            args.file, args.expect_id, args.verify_patch
+                        )
+                    )
                 else:
                     result = inspect_saved(_saved(args), args.verify_patch is not None)
             elif args.operation == "index":
-                result = publish(_prepare(args), args.out)
+                if args.git_object_format is not None and args.paths is None:
+                    raise ValueError("--git-object-format requires --paths")
+                if args.paths is not None:
+                    result = publish_evidence(
+                        _prepare_evidence(args).comparison, args.out
+                    )
+                else:
+                    result = publish(_prepare(args), args.out)
             else:
                 result = _live_result(args)
             output = _encode_response(args.operation, result, args.text)

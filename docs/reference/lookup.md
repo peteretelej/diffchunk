@@ -122,3 +122,41 @@ Only these two saved reads accept [verification options](../comparisons.md#inspe
 
 The private file format, public JSON response and package have separate versions.
 Checksums detect accidental corruption. Neither a checksum nor a snapshot ID authenticates the file's author.
+
+## Versioned patch evidence
+
+Consumers that need explicit path semantics, section byte spans, gap accounting or Git object-format handling can opt into the versioned evidence workflow without changing legacy defaults. Bare `diffchunk-mcp cli info` continues to report format 1 and parser compatibility 1. Discover evidence capabilities under the same `response_version: 1` envelope with `cli info --evidence`:
+
+```sh
+diffchunk-mcp cli info --evidence
+diffchunk-mcp cli index --patch changes.diff --out evidence.json --paths git --git-object-format sha1
+diffchunk-mcp cli info --evidence --file evidence.json
+diffchunk-mcp cli lookup --patch changes.diff --paths git --inventory
+diffchunk-mcp cli lookup --evidence --file evidence.json --expect-id SNAPSHOT_ID --verify-patch changes.diff --path new.py
+```
+
+`cli info --evidence` reports `evidence_version` (currently `1`), `parser_compatibility` (`2`), `readable_formats` (`[2]`), `writable_formats` (`[2]`), supported `path_semantics` (`git`, `literal`, `unknown`), `git_object_formats` (`sha1`, `sha256`, `unknown`) and `projections` (`inventory`, `detail`).
+
+For `cli index --patch P --out F` and direct `cli lookup --patch P`, `--paths git|literal|unknown` selects evidence preparation (format 2 and parser compatibility 2). Optional `--git-object-format sha1|sha256` requires `--paths`; omitting it records `unknown`. Omitting `--paths` keeps legacy format 1 behavior. Existing `--encoding` and provenance options (`--repository`, `--old-revision`, `--new-revision`, `--comparison-settings`) work unchanged, and provenance never drives path or object-format interpretation. Identical patch bytes prepared under different path semantics, Git object formats or decoding policies always produce distinct version 2 logical snapshot IDs, even when resolved path names coincide.
+
+For saved format 2 files, pass `--evidence` to `cli info --evidence --file F` and `cli lookup --evidence --file F`. Passing format 2 to legacy commands without `--evidence`, passing format 1 with `--evidence`, supplying preparation flags (`--paths`, `--git-object-format`, `--encoding` or provenance) with `--file`, passing `--evidence` with `--patch`, or passing `--git-object-format` without `--paths` fails with an actionable error. Direct evidence `lookup --patch P --paths ...` accepts `--expect-id` (verified before emitting any output) and rejects `--verify-patch` because the direct patch is already the original input. Saved evidence `info` and `lookup` accept `--expect-id` and `--verify-patch` independently.
+
+Verification boundaries are distinct:
+
+- Historical saved reads without `--verify-patch` inspect metadata without reading the original patch and report `patch_verified: false`.
+- Metadata-only `cli info --evidence --file F --verify-patch P` and `cli lookup --evidence --file F --verify-patch P` read and hash `P` once (including on resumed pages) to check the raw patch length and SHA-256 digest only. Their `patch_verified: true` does not prove fact derivation from `P`.
+- `--expect-id` is an independent constraint pinning the caller-known logical snapshot identity (binding raw digest, length, settings, provenance, ordered sections and gaps).
+- Neither file checksums nor caller-supplied provenance authenticate data or verify repository revisions.
+
+Each evidence section keeps `old` and `new` side evidence (`present`, `status`, authoritative `path`, `reason` and raw/decoded `labels`) separate from each other, plus exact half-open byte `span`, section `sha256`, `kind`, `change_kind`, modes, paired Git `old_label`/`new_label`, `coordinate_status`, `text_status`, `reason` and detail `edits`. Absent sides never match `--path`. Only proven resolved matches and directly selected `--section-id` values appear in `sections`. When any present side is `unresolved`, every requested `--path` is conservatively reported once in `uncertain_paths` (with `matched_sections`, `unresolved_sections` and `unresolved_sides`), even when proven matches coexist. `missing_paths` lists only requested paths with neither proven matches nor unresolved uncertainty.
+
+Evidence responses keep three completeness concepts separate:
+
+- `scope.extraction_complete` reports whether all sections are supported (`omissions == 0`) and all bytes are accounted for (`bytes_complete`). Recognized binary sections are not omissions; bounded unsupported sections (such as gitlinks, unconfirmed empty files or explicit UTF-8 undecodable hunk payloads) preserve available partial facts and appear in `omissions`.
+- `scope.paths_complete` reports whether all present sides have resolved authoritative paths and all bytes are accounted for.
+- `scope.bytes_complete` reports whether there are no `unassigned` blank spans outside sections (`excluded_gaps` for BOM, Git show preamble and Git mail signature are accounted excluded regions). `scope.complete` requires all three.
+- `delivery_complete` reports pagination status only and becomes `true` on the final page (with `continuation: null`) even when `scope.complete` is `false`.
+
+Evidence lookup pages matched records in patch order, then `missing_paths`, `uncertain_paths` and `missing_section_ids` in normalized request order, then `omissions` and classified `gaps` in original order. Version 2 continuation tokens bind operation, projection, response/evidence/parser contracts, snapshot ID, effective settings, normalized selection, expected-ID constraint, verification state, text mode, byte budget and position. Legacy version 1 tokens remain valid only on legacy queries.
+
+Saved format 2 files use the same canonical UTF-8 JSON, integrity checksum, no-replacement hard-link publication and `info --evidence --file` recovery model as format 1. They contain only validated metadata and caller provenance, never patch bodies, source text or filesystem locations, and can be relocated freely after preparation. Older readers (such as Diffchunk 1.1.0) lack `--evidence` and `--paths` and reject format 2 files. Diffchunk never rewrites or silently migrates saved comparisons; keep the original patch to prepare a fresh comparison when switching formats or interpretations, and manage file retention and removal in the calling workflow.

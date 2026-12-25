@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from src import lookup
+from src import comparison, index, lookup
 from src.cli import main
 
 DATA = Path(__file__).parent / "test_data"
@@ -591,3 +591,709 @@ def test_source_and_verification_flags(patch, tmp_path, invoke):
             value,
             error="require --patch",
         )
+
+
+# Frozen format 1 fixture captured from the unchanged installed diffchunk-mcp 1.1.0 launcher:
+# - Command: diffchunk-mcp cli index --patch legacy.diff --out legacy.json
+#   --repository example/legacy --old-revision base110 --new-revision head110
+#   --comparison-settings '{"mode":"legacy"}'
+# - Resumed lookup: diffchunk-mcp cli lookup --file legacy.json
+#   --expect-id 59d929722a1fdbb6629925e9b53e02b99edfdb730f6828a21ce88fdf7376e1cc
+#   --verify-patch legacy.diff --path old.py --path app.py --path absent.py
+#   --section-id 3 --max-bytes 1350 (compact JSON output, no --text)
+LEGACY_110_PATCH = (
+    b"diff --git a/old.py b/new.py\n"
+    b"similarity index 75%\n"
+    b"rename from old.py\n"
+    b"rename to new.py\n"
+    b"--- a/old.py\n"
+    b"+++ b/new.py\n"
+    b"@@ -10,5 +10,4 @@\n"
+    b" keep\n"
+    b"-old\n"
+    b"+new\n"
+    b" mid\n"
+    b"-drop\n"
+    b" end\n"
+    b"diff --git a/app.py b/app.py\n"
+    b"--- a/app.py\n"
+    b"+++ b/app.py\n"
+    b"@@ -1 +1 @@\n"
+    b"-a\n"
+    b"+b\n"
+    b"diff --git a/gone.py b/gone.py\n"
+    b"deleted file mode 100644\n"
+    b"--- a/gone.py\n"
+    b"+++ /dev/null\n"
+    b"@@ -1 +0,0 @@\n"
+    b"-bye\n"
+)
+LEGACY_110_SNAPSHOT_ID = (
+    "59d929722a1fdbb6629925e9b53e02b99edfdb730f6828a21ce88fdf7376e1cc"
+)
+LEGACY_110_SAVED = (
+    b'{"counts":{"edit_blocks":4,"omissions":0,"sections":3},"facts":{"omissions":0,'
+    b'"parser_compatibility":1,"patch_sha256":"830027cbe659bfa3624c251385477b2a966f340cbb8b3b9db372b4898514db97",'
+    b'"sections":[{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":11,"start_line":11},"old":{"end_line":11,"start_line":11}},'
+    b'{"new":null,"old":{"end_line":13,"start_line":13}}],"id":1,"kind":"rename",'
+    b'"new_mode":null,"new_path":"new.py","old_mode":null,"old_path":"old.py","reason":null},'
+    b'{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":1,"start_line":1},"old":{"end_line":1,"start_line":1}}],'
+    b'"id":2,"kind":"modify","new_mode":null,"new_path":"app.py","old_mode":null,"old_path":"app.py","reason":null},'
+    b'{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":null,"old":{"end_line":1,"start_line":1}}],"id":3,"kind":"delete",'
+    b'"new_mode":null,"new_path":null,"old_mode":"100644","old_path":"gone.py","reason":null}],'
+    b'"settings":{"decoding_policy":"auto","encoding":"utf-8"}},"format":"diffchunk-comparison",'
+    b'"format_version":1,"integrity":"431716dc7f6677da9f24cbf77b6b49f3ee3b4e7a6e97dcdcdf9a4e1050e6eaf1",'
+    b'"parser_compatibility":1,"patch_sha256":"830027cbe659bfa3624c251385477b2a966f340cbb8b3b9db372b4898514db97",'
+    b'"provenance":{"comparison_settings":{"mode":"legacy"},"new_revision":"head110",'
+    b'"old_revision":"base110","repository":"example/legacy"},'
+    b'"snapshot_id":"59d929722a1fdbb6629925e9b53e02b99edfdb730f6828a21ce88fdf7376e1cc"}'
+)
+LEGACY_110_TOKEN = (
+    "WzEsIjYzZjRhYjVhNjMzZjFiNDgzNjgyZTE1MThlMzk1YzI2MjMxZjkzNDUxZGQ3ZmIxNDhkODNmNWVhYzU2YTIzYmUiLDJd"
+    ".885bb06766ba24535eace8c9545aeb9b593fcadbed987e9d46ad52d6dfb7492d"
+)
+LEGACY_110_RESUMED_PAGE = (
+    b'{"response_version":1,"operation":"lookup","result":{'
+    b'"snapshot_id":"59d929722a1fdbb6629925e9b53e02b99edfdb730f6828a21ce88fdf7376e1cc",'
+    b'"patch_sha256":"830027cbe659bfa3624c251385477b2a966f340cbb8b3b9db372b4898514db97",'
+    b'"patch_verified":true,"parser_compatibility":1,'
+    b'"provenance":{"repository":"example/legacy","old_revision":"base110",'
+    b'"new_revision":"head110","comparison_settings":{"mode":"legacy"}},'
+    b'"settings":{"encoding":"utf-8","decoding_policy":"auto"},"projection":"detail",'
+    b'"scope":{"sections":3,"omissions":0,"complete":true},'
+    b'"totals":{"matched_sections":3,"requested_paths":3,"requested_section_ids":1,'
+    b'"missing_paths":1,"missing_section_ids":0},"sections":['
+    b'{"id":2,"kind":"modify","old_path":"app.py","new_path":"app.py","old_mode":null,'
+    b'"new_mode":null,"binary":false,"coordinate_status":"available","reason":null,'
+    b'"edits":[{"old":{"start_line":1,"end_line":1},"new":{"start_line":1,"end_line":1}}],'
+    b'"edit_offset":0,"section_final":true},'
+    b'{"id":3,"kind":"delete","old_path":"gone.py","new_path":null,"old_mode":"100644",'
+    b'"new_mode":null,"binary":false,"coordinate_status":"available","reason":null,'
+    b'"edits":[{"old":{"start_line":1,"end_line":1},"new":null}],"edit_offset":0,"section_final":true}],'
+    b'"missing_paths":["absent.py"],"missing_section_ids":[],"omissions":[],'
+    b'"delivery_complete":true,"continuation":null}}\n'
+)
+
+
+def test_legacy_110_frozen_snapshot_and_cursor_compatibility(
+    tmp_path, capsysbinary, invoke
+):
+    patch = tmp_path / "legacy.diff"
+    saved = tmp_path / "legacy.json"
+    patch.write_bytes(LEGACY_110_PATCH)
+    saved.write_bytes(LEGACY_110_SAVED)
+
+    # Candidate reads 1.1.0 saved file and resumes the exact 1.1.0 continuation token byte-for-byte.
+    info = invoke("info", "--file", saved, "--expect-id", LEGACY_110_SNAPSHOT_ID)
+    assert info["format_version"] == 1 and info["snapshot_id"] == LEGACY_110_SNAPSHOT_ID
+    assert info["patch_verified"] is False
+
+    status = main(
+        [
+            "lookup",
+            "--file",
+            str(saved),
+            "--expect-id",
+            LEGACY_110_SNAPSHOT_ID,
+            "--verify-patch",
+            str(patch),
+            "--path",
+            "old.py",
+            "--path",
+            "app.py",
+            "--path",
+            "absent.py",
+            "--section-id",
+            "3",
+            "--max-bytes",
+            "1350",
+            "--continuation",
+            LEGACY_110_TOKEN,
+        ]
+    )
+    output = capsysbinary.readouterr()
+    assert status == 0 and not output.err
+    assert output.out == LEGACY_110_RESUMED_PAGE
+
+    # Crossed versions are rejected with actionable messages, and legacy still works after format 2 creation.
+    invoke("info", "--evidence", "--file", saved, error="format version 1")
+    invoke(
+        "lookup", "--evidence", "--file", saved, "--inventory", error="format version 1"
+    )
+    ev_dest = tmp_path / "evidence.json"
+    ev_receipt = invoke("index", "--patch", patch, "--out", ev_dest, "--paths", "git")
+    assert ev_receipt["format_version"] == 2
+    assert ev_receipt["snapshot_id"] != LEGACY_110_SNAPSHOT_ID
+    invoke("info", "--file", ev_dest, error="requires --evidence")
+    invoke("lookup", "--file", ev_dest, "--inventory", error="requires --evidence")
+    assert (
+        invoke("info", "--file", saved, "--expect-id", LEGACY_110_SNAPSHOT_ID)[
+            "snapshot_id"
+        ]
+        == LEGACY_110_SNAPSHOT_ID
+    )
+
+
+def test_evidence_saved_lifecycle_parity_relocation_and_body_exclusion(
+    tmp_path, monkeypatch, invoke
+):
+    patch = tmp_path / "rich.diff"
+    patch.write_bytes(
+        b"commit abcdef0\nAuthor: Diffchunk <a@example.org>\n\n    msg\n\n"
+        b"diff --git a/old.py b/new.py\nrename from old.py\nrename to new.py\n"
+        b"--- a/old.py\n+++ b/new.py\n@@ -10,4 +10,3 @@\n keep\n-secret removed body\n+secret added body\n-gone\n keep\n\n"
+        b"diff --git a/pic.png b/pic.png\nBinary files a/pic.png and b/pic.png differ\n"
+        b"diff --git a/lib b/lib\nindex 111..222 160000\n--- a/lib\n+++ b/lib\n"
+        b"@@ -1 +1 @@\n-Subproject commit 111\n+Subproject commit 222\n"
+        b"-- \n2.46.0\n\n"
+    )
+    dest = tmp_path / "evidence.json"
+    prep = [
+        "--paths",
+        "git",
+        "--git-object-format",
+        "sha1",
+        "--repository",
+        "example/project",
+        "--old-revision",
+        "base",
+        "--new-revision",
+        "head",
+        "--comparison-settings",
+        '{"flag":true}',
+    ]
+    receipt = invoke("index", "--patch", patch, "--out", dest, *prep)
+    assert receipt["format"] == "diffchunk-comparison"
+    assert receipt["format_version"] == 2 and receipt["parser_compatibility"] == 2
+    assert receipt["patch_length"] == len(patch.read_bytes())
+    assert receipt["counts"] == {
+        "sections": 3,
+        "edit_blocks": 1,
+        "omissions": 1,
+        "unresolved_sides": 0,
+        "gaps": 3,
+        "unassigned_gaps": 1,
+    }
+    raw_saved = dest.read_bytes()
+    for secret in (
+        b"secret removed body",
+        b"secret added body",
+        b"diff --git",
+        b"Subproject commit",
+        b"rich.diff",
+        b"evidence.json",
+    ):
+        assert secret not in raw_saved
+
+    # Direct vs verified saved parity (inventory, detail, text).
+    for query in [
+        ["--inventory"],
+        ["--inventory", "--text"],
+        [
+            "--path",
+            "old.py",
+            "--path",
+            "pic.png",
+            "--section-id",
+            "3",
+            "--path",
+            "miss",
+        ],
+    ]:
+        direct = invoke("lookup", "--patch", patch, *prep, *query)
+        verified = invoke(
+            "lookup",
+            "--evidence",
+            "--file",
+            dest,
+            "--expect-id",
+            receipt["snapshot_id"],
+            "--verify-patch",
+            patch,
+            *query,
+        )
+        assert verified == direct
+        historical = invoke(
+            "lookup",
+            "--evidence",
+            "--file",
+            dest,
+            "--expect-id",
+            receipt["snapshot_id"],
+            *query,
+        )
+        assert historical == {**direct, "patch_verified": False}
+
+    # Relocate and remove original patch: historical inspection and lookup never call extractor.
+    moved = dest.rename(tmp_path / "relocated.json")
+    patch.unlink()
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Historical saved evidence must not extract or replay patch bytes")
+
+    monkeypatch.setattr(comparison, "extract_evidence", forbidden)
+    monkeypatch.setattr(comparison, "replay_evidence", forbidden)
+    monkeypatch.setattr(index, "replay_evidence", forbidden)
+    info = invoke(
+        "info", "--evidence", "--file", moved, "--expect-id", receipt["snapshot_id"]
+    )
+    assert info["patch_verified"] is False
+    assert info["omissions_by_reason"] == {"unsupported_gitlink": 1}
+    assert info["gaps_by_kind"] == {"preamble": 1, "unassigned": 1, "signature": 1}
+    assert (
+        info["scope"]["bytes_complete"] is False and info["scope"]["complete"] is False
+    )
+    hist_inv = invoke(
+        "lookup",
+        "--evidence",
+        "--file",
+        moved,
+        "--expect-id",
+        receipt["snapshot_id"],
+        "--inventory",
+    )
+    assert [s["id"] for s in hist_inv["sections"]] == [1, 2, 3]
+    assert hist_inv["patch_verified"] is False
+
+
+def test_evidence_fresh_process_continuation_and_stale_patch(tmp_path):
+    patch = tmp_path / "proc.diff"
+    patch.write_bytes("".join(section(f"file{i}") for i in range(6)).encode())
+    dest = tmp_path / "ev.json"
+
+    def run(*flags):
+        return subprocess.run(
+            [sys.executable, "-m", "src.main", "cli", *map(str, flags)],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            cwd=Path(__file__).resolve().parents[1],
+            timeout=15,
+        )
+
+    rec_run = run("index", "--patch", patch, "--out", dest, "--paths", "git")
+    assert rec_run.returncode == 0 and not rec_run.stderr
+    sid = json.loads(rec_run.stdout)["result"]["snapshot_id"]
+
+    page1_run = run(
+        "lookup",
+        "--evidence",
+        "--file",
+        dest,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch,
+        "--inventory",
+        "--max-bytes",
+        "1800",
+    )
+    assert page1_run.returncode == 0 and not page1_run.stderr
+    page1 = json.loads(page1_run.stdout)["result"]
+    token = page1["continuation"]
+    assert token
+
+    # Changing verification or expected ID on resume fails.
+    for dropped in [
+        ["--expect-id", sid],
+        ["--verify-patch", patch],
+        [],
+    ]:
+        bad = run(
+            "lookup",
+            "--evidence",
+            "--file",
+            dest,
+            *dropped,
+            "--inventory",
+            "--max-bytes",
+            "1800",
+            "--continuation",
+            token,
+        )
+        assert bad.returncode == 1 and b"Invalid continuation" in bad.stderr
+
+    # Same-size, same-mtime edit breaks verified resume.
+    before = patch.stat()
+    original_bytes = patch.read_bytes()
+    patch.write_bytes(original_bytes.replace(b"deleted", b"DELETED", 1))
+    os.utime(patch, ns=(before.st_atime_ns, before.st_mtime_ns))
+    stale = run(
+        "lookup",
+        "--evidence",
+        "--file",
+        dest,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch,
+        "--inventory",
+        "--max-bytes",
+        "1800",
+        "--continuation",
+        token,
+    )
+    assert stale.returncode == 1 and b"Patch digest" in stale.stderr
+
+    # Restore patch and finish across fresh processes.
+    patch.write_bytes(original_bytes)
+    ids = [s["id"] for s in page1["sections"]]
+    while token:
+        nxt = run(
+            "lookup",
+            "--evidence",
+            "--file",
+            dest,
+            "--expect-id",
+            sid,
+            "--verify-patch",
+            patch,
+            "--inventory",
+            "--max-bytes",
+            "1800",
+            "--continuation",
+            token,
+        )
+        assert nxt.returncode == 0 and not nxt.stderr
+        body = json.loads(nxt.stdout)["result"]
+        ids.extend(s["id"] for s in body["sections"])
+        token = body["continuation"]
+    assert ids == [1, 2, 3, 4, 5, 6]
+
+
+def test_evidence_empty_and_option_incompatibilities(patch, tmp_path, invoke):
+    empty_patch = tmp_path / "empty.diff"
+    empty_patch.write_bytes(b"")
+    empty_dest = tmp_path / "empty_ev.json"
+    rec = invoke("index", "--patch", empty_patch, "--out", empty_dest, "--paths", "git")
+    assert rec["counts"] == {
+        "sections": 0,
+        "edit_blocks": 0,
+        "omissions": 0,
+        "unresolved_sides": 0,
+        "gaps": 0,
+        "unassigned_gaps": 0,
+    }
+    info = invoke("info", "--evidence", "--file", empty_dest)
+    assert info["scope"]["complete"] is True and info["gaps_by_kind"] == {}
+    saved = invoke("lookup", "--evidence", "--file", empty_dest, "--inventory")
+    assert (
+        saved["sections"] == [] and saved["gaps"] == [] and saved["delivery_complete"]
+    )
+
+    ev_dest = tmp_path / "ev.json"
+    invoke("index", "--patch", patch, "--out", ev_dest, "--paths", "git")
+    invoke(
+        "index",
+        "--patch",
+        patch,
+        "--out",
+        tmp_path / "fail.json",
+        "--git-object-format",
+        "sha1",
+        error="--git-object-format requires --paths",
+    )
+    invoke(
+        "lookup",
+        "--patch",
+        patch,
+        "--git-object-format",
+        "sha1",
+        "--inventory",
+        error="--git-object-format requires --paths",
+    )
+    invoke(
+        "lookup",
+        "--patch",
+        patch,
+        "--evidence",
+        "--inventory",
+        error="--evidence requires --file",
+    )
+    invoke(
+        "lookup",
+        "--patch",
+        patch,
+        "--evidence",
+        "--paths",
+        "git",
+        "--inventory",
+        error="--evidence requires --file",
+    )
+    invoke("info", "--evidence", "--expect-id", "0" * 64, error="require --file")
+    for flag, value in [
+        ("--paths", "git"),
+        ("--git-object-format", "sha1"),
+        ("--encoding", "utf-8"),
+        ("--repository", "r"),
+    ]:
+        invoke(
+            "lookup",
+            "--evidence",
+            "--file",
+            ev_dest,
+            "--inventory",
+            flag,
+            value,
+            error="require --patch",
+        )
+
+
+@pytest.mark.parametrize("case", ["utf8-bom", "utf16-bom", "shift-jis-auto"])
+def test_evidence_auto_bom_and_non_utf8_relocation_and_replay(
+    tmp_path, monkeypatch, invoke, case
+):
+    if case == "utf8-bom":
+        raw = b"\xef\xbb\xbf" + section("café").encode("utf-8")
+    elif case == "utf16-bom":
+        raw = section("café").encode("utf-16")
+    else:
+        body = (
+            "@@ -1,8 +1,8 @@\n"
+            + "-日本語のテキストファイルの内容を変更しました\n" * 8
+            + "+新しい日本語のテキストファイルの内容です\n" * 8
+        )
+        raw = section("名前.txt", body).encode("shift_jis")
+
+    patch = tmp_path / f"{case}.diff"
+    patch.write_bytes(raw)
+    dest = tmp_path / f"{case}.json"
+    receipt = invoke("index", "--patch", patch, "--out", dest, "--paths", "git")
+    moved = dest.rename(tmp_path / f"{case}-moved.json")
+    moved_patch = patch.rename(tmp_path / f"{case}-moved.diff")
+
+    info = invoke(
+        "info",
+        "--evidence",
+        "--file",
+        moved,
+        "--expect-id",
+        receipt["snapshot_id"],
+        "--verify-patch",
+        moved_patch,
+    )
+    assert info["settings"]["decoding_policy"] == "auto"
+    assert info["patch_verified"] is True
+
+    # Body-dependent replay must not rerun chardet and must keep decoding_policy == "auto".
+    def forbid_detect(*args, **kwargs):
+        pytest.fail("Replay must never rerun chardet auto-detection")
+
+    monkeypatch.setattr(comparison.chardet, "detect", forbid_detect)
+    verified = index.read_saved_evidence(
+        str(moved),
+        receipt["snapshot_id"],
+        str(moved_patch),
+        require_body=True,
+    )
+    assert verified.patch_verified is True
+    assert verified.patch_bytes == raw
+    assert verified.evidence is not None
+    assert verified.evidence.facts == verified.comparison.facts
+    assert verified.evidence.facts.settings.decoding_policy == "auto"
+    assert verified.evidence.section_bytes(verified.evidence.facts.sections[0])
+
+    # Missing expected_id or verify_patch fails on body-dependent reads.
+    with pytest.raises(ValueError, match="Expected snapshot ID is required"):
+        index.read_saved_evidence(str(moved), None, str(moved_patch), require_body=True)
+    with pytest.raises(ValueError, match="Original patch is required"):
+        index.read_saved_evidence(
+            str(moved), receipt["snapshot_id"], None, require_body=True
+        )
+
+
+def _rehash_evidence(record):
+    facts = record["facts"]
+    prov = record["provenance"]
+    record["snapshot_id"] = hashlib.sha256(
+        canonical(
+            {
+                "domain": "diffchunk-evidence",
+                "facts": facts,
+                "identity_version": 2,
+                "provenance": prov,
+            }
+        )
+    ).hexdigest()
+    record.pop("integrity", None)
+    record["integrity"] = hashlib.sha256(canonical(record)).hexdigest()
+    return canonical(record)
+
+
+def test_evidence_rejects_corrupt_and_inconsistent_rechecksummed_records(
+    patch, tmp_path, invoke
+):
+    dest = tmp_path / "ev.json"
+    invoke("index", "--patch", patch, "--out", dest, "--paths", "git")
+    original = dest.read_bytes()
+
+    for bad, err in [
+        (original[:-1], "Malformed or noncanonical"),
+        (original + b"\n", "Malformed or noncanonical"),
+        (
+            original.replace(b'"gaps":0', b'"gaps":0,"gaps":0', 1),
+            "Malformed or noncanonical",
+        ),
+        (original.replace(b'"one"', b'"two"', 1), "integrity mismatch"),
+    ]:
+        dest.write_bytes(bad)
+        invoke("info", "--evidence", "--file", dest, error=err)
+
+    def mutate(fn, err):
+        record = json.loads(original)
+        fn(record)
+        dest.write_bytes(_rehash_evidence(record))
+        invoke("info", "--evidence", "--file", dest, error=err)
+
+    mutate(
+        lambda r: r.__setitem__("format_version", True), "Unsupported saved evidence"
+    )
+    mutate(
+        lambda r: r["facts"].__setitem__("patch_length", True),
+        "Invalid evidence facts",
+    )
+    mutate(
+        lambda r: r["facts"]["settings"].__setitem__("bom_length", True),
+        "Invalid evidence settings",
+    )
+    mutate(
+        lambda r: r["facts"]["settings"].__setitem__("encoding", "utf-7"),
+        "patch encoding",
+    )
+    mutate(
+        lambda r: r["facts"]["settings"].__setitem__("encoding", "utf8"),
+        "patch encoding",
+    )
+    mutate(
+        lambda r: r["facts"]["settings"].__setitem__("framing", "decoded"),
+        "framing capability",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__("id", True),
+        "section evidence fields",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0]["old"].__setitem__("present", False),
+        "absent side",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0]["old"].update(
+            {"status": "unresolved", "path": None, "reason": "unknown_path_semantics"}
+        ),
+        "unknown-path reason",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0]["old"]["labels"].append(
+            r["facts"]["sections"][0]["old"]["labels"][0]
+        ),
+        "path labels",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0].update(
+            {
+                "old_label": {
+                    "raw": "111",
+                    "status": "full",
+                    "algorithm": "sha1",
+                    "reason": None,
+                },
+                "new_label": {
+                    "raw": "222",
+                    "status": "abbreviated",
+                    "algorithm": None,
+                    "reason": "abbreviated_git_object_label",
+                },
+            }
+        ),
+        "classification mismatch",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__("binary", True),
+        "binary section",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__("edits", []),
+        "Modify section requires edits",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0]["edits"][0]["old"].__setitem__(
+            "start_line", True
+        ),
+        "line range",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0]["span"].__setitem__(
+            "end", r["facts"]["patch_length"] - 1
+        ),
+        "Incomplete byte coverage",
+    )
+    mutate(
+        lambda r: r["counts"].__setitem__("gaps", True),
+        "Invalid counts",
+    )
+    # Wrong snapshot_id with valid integrity checksum.
+    wrong_id = json.loads(original)
+    wrong_id["snapshot_id"] = "0" * 64
+    wrong_id.pop("integrity")
+    wrong_id["integrity"] = hashlib.sha256(canonical(wrong_id)).hexdigest()
+    dest.write_bytes(canonical(wrong_id))
+    invoke("info", "--evidence", "--file", dest, error="identity mismatch")
+
+
+def test_evidence_tampered_valid_fact_digest_only_vs_expect_id_and_replay(
+    patch, tmp_path, invoke
+):
+    dest = tmp_path / "ev.json"
+    original_receipt = invoke(
+        "index", "--patch", patch, "--out", dest, "--paths", "git"
+    )
+    original_id = original_receipt["snapshot_id"]
+
+    # Edit the saved fact in a structurally valid way (line 1 -> line 2), keeping patch_sha256 intact,
+    # and recalculate snapshot_id and integrity.
+    record = json.loads(dest.read_bytes())
+    record["facts"]["sections"][0]["edits"][0]["old"] = {"start_line": 2, "end_line": 2}
+    record["facts"]["sections"][0]["edits"][0]["new"] = {"start_line": 2, "end_line": 2}
+    dest.write_bytes(_rehash_evidence(record))
+    tampered_id = record["snapshot_id"]
+    assert tampered_id != original_id
+
+    # Digest-only verification passes without --expect-id (patch_verified checks raw digest only).
+    info = invoke("info", "--evidence", "--file", dest, "--verify-patch", patch)
+    assert info["patch_verified"] is True and info["snapshot_id"] == tampered_id
+    looked = invoke(
+        "lookup", "--evidence", "--file", dest, "--verify-patch", patch, "--inventory"
+    )
+    assert looked["patch_verified"] is True and looked["snapshot_id"] == tampered_id
+
+    # Original expected ID rejects the tampered file.
+    invoke(
+        "info",
+        "--evidence",
+        "--file",
+        dest,
+        "--expect-id",
+        original_id,
+        "--verify-patch",
+        patch,
+        error="Expected snapshot ID",
+    )
+    invoke(
+        "lookup",
+        "--evidence",
+        "--file",
+        dest,
+        "--expect-id",
+        original_id,
+        "--verify-patch",
+        patch,
+        "--inventory",
+        error="Expected snapshot ID",
+    )
+
+    # Body-dependent verification replays from the verified buffer and rejects differing facts even with tampered_id.
+    with pytest.raises(ValueError, match="Replayed patch facts do not match"):
+        index.read_saved_evidence(str(dest), tampered_id, str(patch), require_body=True)

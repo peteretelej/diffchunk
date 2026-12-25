@@ -4,6 +4,7 @@ Save a comparison when several processes need the same changed line numbers.
 The saved file contains paths, edit ranges and metadata. Keep the patch separately if you need the diff text.
 
 For a single query, [look up changed lines directly](cli.md#find-changed-lines).
+For explicit path semantics, Git object-format declarations and format 2 saved evidence, see [versioned patch evidence](reference/lookup.md#versioned-patch-evidence).
 
 ## Save the comparison
 
