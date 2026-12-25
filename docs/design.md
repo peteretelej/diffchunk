@@ -34,7 +34,16 @@ The saved reader reads the requested file once. It needs neither the original pa
 
 ## Stability Contract
 
-As of 1.0.0 the registered MCP surface is frozen under semver: tool names, parameter names and defaults, output shapes, and error strings are stable. A change to any locked element is a breaking (major) release; additive surface (new tools or optional parameters) is minor; fixes are patch. The locked surface is the seven registered tools (`load_diff`, `list_chunks`, `get_chunk`, `find_chunks_for_files`, `get_file_diff`, `get_file_diffs`, `unload_diff`) plus the `diffchunk://current` resource, the environment variables `DIFFCHUNK_MAX_CHUNK_BYTES` and `DIFFCHUNK_MAX_OUTPUT_BYTES`, and the error-delivery mechanism: since the 2.x migration, `ValueError` raised by the SDK-free tools layer is translated to `ToolError` at the server boundary (the `_register_tool` wrapper in `server.py`) and delivered to clients as `Error executing tool <name>: <message>`. The user-facing statement of this contract lives in the README's Stability and Versioning section.
+Since 1.0.0, diffchunk follows semantic versioning for the MCP server.
+The following changes require a major release.
+
+- Changing any of the seven [tool names](mcp.md#review-a-diff), parameter names or defaults
+- Changing result shapes, including [empty results](#empty-results) and the `diffchunk://current` resource
+- Changing the `DIFFCHUNK_MAX_CHUNK_BYTES` or `DIFFCHUNK_MAX_OUTPUT_BYTES` environment variables
+- Changing error messages or how the server delivers them to clients
+
+New tools and optional parameters ship in minor releases. Fixes ship in patch releases.
+The [CLI response and saved file formats](reference/cli.md#capabilities) have their own versions.
 
 ## Tools
 

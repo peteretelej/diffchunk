@@ -1,0 +1,79 @@
+# Save and reopen a comparison
+
+Save a comparison when several processes need the same changed line numbers.
+The saved file contains paths, edit ranges and metadata. Keep the patch separately if you need the diff text.
+
+For a single query, [look up changed lines directly](cli.md#find-changed-lines).
+
+## Save the comparison
+
+Start with the [CLI installation](cli.md#start-with-the-changed-files).
+Run the following in a POSIX shell in your repository. Use a private directory and fresh filenames.
+Git overwrites an existing patch. diffchunk refuses to overwrite a saved comparison.
+
+```sh
+# Pin both revisions and save the comparison only if Git succeeds
+new=$(git rev-parse HEAD) &&
+old=$(git merge-base main "$new") &&
+git diff --full-index --no-ext-diff --no-textconv --find-renames \
+  --output=changes.diff "$old" "$new" &&
+diffchunk-mcp cli index --patch changes.diff --out comparison.json \
+  --repository example/project --old-revision "$old" --new-revision "$new"
+```
+
+Replace `example/project` with your repository name. If you already have a patch, you can index it directly.
+Leave out any repository or revision you can't establish.
+
+```sh
+# Use this instead of the Git example for an existing patch
+diffchunk-mcp cli index --patch changes.diff --out comparison.json
+```
+
+Keep the JSON receipt. Give each reader the file and the receipt's `result.snapshot_id`.
+After the writer exits, you can move the file and read it without the patch, a checkout or a running server.
+
+## Inspect a saved comparison
+
+Replace `SNAPSHOT_ID` with the value from the receipt.
+
+```sh
+# Check the saved identity and compare the patch bytes with the saved digest
+diffchunk-mcp cli info --file comparison.json --expect-id SNAPSHOT_ID --verify-patch changes.diff
+```
+
+- `--expect-id` checks that you opened the intended comparison.
+- `--verify-patch` reads and hashes the supplied patch on this invocation. Without it, `patch_verified` is false, even if an earlier check succeeded.
+
+Both options work with `info --file` and `lookup --file`.
+Neither proves which repository or commits produced the patch.
+
+## Read the edits
+
+```sh
+# Find section IDs and paths in the saved file
+diffchunk-mcp cli lookup --file comparison.json --expect-id SNAPSHOT_ID --inventory
+
+# Query both names of a renamed file in a single call
+diffchunk-mcp cli lookup --file comparison.json --expect-id SNAPSHOT_ID \
+  --path old.py --path new.py
+```
+
+Check [coverage and pagination](reference/lookup.md#coverage) before relying on the results.
+A rename that matches both paths appears once.
+
+For a replacement at line 11, read line 11 from each side's own path and revision.
+For a deletion, the new range is null.
+
+```sh
+# In the original repository, use the commit IDs captured above
+git show "$old:old.py"
+git show "$new:new.py"
+```
+
+## Keep or remove the files
+
+A reader validates the saved file on each call. It only reads the original patch if you request verification.
+Keep both files private. Names and repository details can be sensitive.
+
+You control where the files live and when to delete them. An upgrade or uninstall leaves them in place.
+If a reader [can't open a saved file](troubleshooting.md#saved-comparison-errors), you may need the patch to create a new one.

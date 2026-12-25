@@ -119,6 +119,8 @@ After a release, verify the actual artifact before recording that an installatio
 
 ### Dependencies
 
+Dependabot skips major version updates for uv dependencies. Check for fixes that require a major upgrade when reviewing dependencies.
+
 ```bash
 # Monthly updates
 uv tree --outdated

@@ -1,0 +1,65 @@
+# Troubleshooting
+
+## No changes
+
+First check that your patch contains the changes you expected.
+The server and CLI navigation commands look for Git sections starting with `diff --git a/`.
+For a plain unified diff, use [lookup](reference/lookup.md) to get line ranges.
+
+Generated files and sections without nonblank edits may all be filtered out.
+Try again with the filters disabled.
+
+```sh
+# Include lock files, whitespace changes and renames without edits
+diffchunk-mcp cli list --patch changes.diff --no-skip-generated --no-skip-trivial --text
+```
+
+For MCP, set `skip_generated=False` and `skip_trivial=False` on `load_diff`.
+An empty list includes `empty: true` and a `reason`. Single chunk and file reads fail on an empty list.
+See [empty results](design.md#empty-results) for the response from each tool.
+
+## File not found
+
+- For the MCP server, pass an absolute path to the patch. Check that the server can read it.
+- For the CLI, check the working directory if you used a relative path.
+- For a file *inside* the patch, copy the name from the chunk list or inventory. Exact lookup treats case and wildcard characters literally.
+
+## Incomplete output
+
+| Symptom | What to do |
+| --- | --- |
+| A chunk ends with `[TRUNCATED]` | Reduce `max_chunk_lines` or `max_chunk_bytes` and list chunks again. Use `compact` only if you can skip deletions |
+| A batch reports `truncated: true` | Request paths in `omitted` separately or raise the batch byte limit |
+| A lookup reports `delivery_complete: false` | [Continue the same query](reference/lookup.md#pagination) |
+| The next edit won't fit on a page | Raise `--max-bytes` and start again without a continuation |
+| A continuation is invalid | Restore the original query options and patch bytes, or restart the lookup |
+
+## Unconfirmed empty files
+
+A header without a body can mean an empty file, an incomplete patch or an omitted deletion.
+For an addition or deletion, diffchunk needs full Git object IDs to confirm that the file was empty.
+Otherwise the section stays in the inventory with reason `unconfirmed_empty_file`.
+
+Regenerate the patch with full IDs. Avoid `-D` (`--irreversible-delete`), which drops deletion bodies.
+
+```sh
+# Write a fresh patch with complete object IDs
+git diff --full-index --output=complete.diff main...HEAD
+```
+
+## Lookup rejects a patch
+
+Lookup checks section boundaries, file names and line counts before reporting coordinates.
+Regenerate a malformed or incomplete patch. If encoding detection fails, pass the known encoding with `--encoding` on a direct lookup or when saving the comparison.
+
+## Saved comparison errors
+
+- **Output exists.** Choose a new path in an existing directory. The filesystem must support hard links. Even a dangling symbolic link prevents replacement.
+- **Missing receipt.** If the writer stopped after creating the file, inspect it before retrying. A crash can also leave a temporary `.diffchunk-` file.
+- **Wrong identity or changed bytes.** Check the saved ID and original patch. Create a new comparison if the patch, settings or repository details changed.
+- **Incompatible or damaged file.** Check [format and parser support](reference/cli.md#capabilities). Use a compatible reader or rebuild from the original patch. diffchunk never rebuilds automatically.
+
+```sh
+# Inspect the saved ID, version, settings and counts
+diffchunk-mcp cli info --file comparison.json
+```
