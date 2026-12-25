@@ -102,9 +102,15 @@ def read_supplied_side(file_path: str | None, absent: bool) -> SuppliedSide:
         return supplied_unavailable("source_unreadable")
 
     try:
+        try:
+            mode = os.fstat(fd).st_mode
+        except OSError:
+            os.close(fd)
+            return supplied_unavailable("source_unreadable")
+        if not stat.S_ISREG(mode):
+            os.close(fd)
+            return supplied_unavailable("source_not_regular_file")
         with os.fdopen(fd, "rb") as handle:
-            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-                return supplied_unavailable("source_not_regular_file")
             return supplied_present(handle.read())
     except OSError:
         return supplied_unavailable("source_unreadable")
@@ -252,7 +258,8 @@ def _check_hunks(
         target_new = hunk.new_start - 1
 
         if old_lines is None:
-            assert new_lines is not None
+            if new_lines is None:
+                return TransformationResult("mismatch", "side_presence_mismatch")
             if hunk.old_count != 0 or target_old != 0:
                 return TransformationResult("mismatch", "hunk_out_of_bounds")
             if target_new != new_pos:
@@ -337,8 +344,7 @@ def _check_hunks(
             return TransformationResult("mismatch", "hunk_out_of_bounds")
 
     if old_lines is None:
-        assert new_lines is not None
-        if new_pos != len(new_lines):
+        if new_lines is None or new_pos != len(new_lines):
             return TransformationResult("mismatch", "trailing_content_mismatch")
     elif new_lines is None:
         if old_pos != len(old_lines):

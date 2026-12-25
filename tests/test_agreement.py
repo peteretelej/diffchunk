@@ -861,6 +861,26 @@ def test_read_supplied_side_regular_empty_and_failures(tmp_path, monkeypatch):
     assert read_supplied_side("", False).reason == "invalid_source_path"
     assert read_supplied_side("a\0b", False).reason == "invalid_source_path"
 
+    # POSIX directory open succeeds and must be rejected via fstat before fdopen.
+    closed: list[int] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "open", lambda *args, **kwargs: 999)
+        mp.setattr(os, "fstat", lambda fd: type("Stat", (), {"st_mode": 0o040755})())
+        mp.setattr(os, "close", lambda fd: closed.append(fd))
+        mp.setattr(
+            os,
+            "fdopen",
+            lambda *args, **kwargs: pytest.fail(
+                "fdopen must not run on non-regular fd"
+            ),
+        )
+        posix_dir = read_supplied_side(str(tmp_path), False)
+    assert (
+        posix_dir.status == "unavailable"
+        and posix_dir.reason == "source_not_regular_file"
+        and closed == [999]
+    )
+
     # Unreadable (PermissionError on regular file) -> unavailable("source_unreadable").
     regular = tmp_path / "secret.txt"
     regular.write_bytes(b"hello")

@@ -699,7 +699,8 @@ def lookup_bytes(
                 page_gaps.append(gaps[sub_index])
         if end_offset > 0:
             kind, sub_index = items[end_item]
-            assert kind == "section"
+            if kind != "section":
+                raise ValueError("Invalid byte pagination state")
             section = chosen.sections[sub_index]
             off = start_offset if end_item == start_item else 0
             page_sections.append(_fragment(section, off, end_offset - off))
@@ -765,7 +766,10 @@ def lookup_bytes(
             break
 
     if best_whole == len(items):
-        assert best_output is not None
+        if best_output is None:
+            raise ValueError(
+                "Byte budget cannot fit the next lookup page; increase --max-bytes"
+            )
         return best_output
 
     next_kind, next_sub = items[best_whole]
