@@ -1,0 +1,21 @@
+diff --git old/a.txt new/a.txt
+index 3367afdbbf91e638efe983616377c60477cc6612..572eb43fe8e34fb87d01c69e01151ff696022924 100644
+--- old/a.txt
++++ new/a.txt
+@@ -1 +1 @@
+-old
++cafÃ©
+diff --git old/b.txt new/b.txt
+index 3367afdbbf91e638efe983616377c60477cc6612..c8c22b19ddc598544c30f96e3eac334ba5e829c3 100644
+--- old/b.txt
++++ new/b.txt
+@@ -1 +1 @@
+-old
++“price €”
+diff --git old/c.txt new/c.txt
+index 3367afdbbf91e638efe983616377c60477cc6612..05009d66e4e68b57af9d5bc4cc77aad17ebd0bb7 100644
+--- old/c.txt
++++ new/c.txt
+@@ -1 +1 @@
+-old
++“ú–{Œê

@@ -27,6 +27,7 @@ from .comparison import (
     PathSemantics,
     SectionEvidence,
     SectionKind,
+    TextDecodability,
     classify_git_label,
     is_known_empty_file,
     replay_evidence,
@@ -258,6 +259,11 @@ _GIT_OBJECT_FORMATS_MAP: dict[str, GitObjectFormat] = {
     "sha256": "sha256",
     "unknown": "unknown",
 }
+_TEXT_DECODABILITIES: dict[str, TextDecodability] = {
+    "decodable": "decodable",
+    "undecodable": "undecodable",
+    "not_applicable": "not_applicable",
+}
 
 
 def _literal(value: Any, allowed: dict[str, _T], context: str) -> _T:
@@ -307,6 +313,7 @@ def _section(
         "new_label",
         "coordinate_status",
         "reason",
+        "text_decodability",
         "edits",
     )
     if type(record["id"]) is not int or record["id"] != ordinal:
@@ -444,6 +451,18 @@ def _section(
                 "Zero-edit mode, rename, or copy section has differing Git labels"
             )
 
+    text_decodability = _literal(
+        record["text_decodability"], _TEXT_DECODABILITIES, "text decodability"
+    )
+    if coordinate_status == "unavailable" or not edits:
+        if text_decodability != "not_applicable":
+            raise ValueError("Invalid text decodability in saved comparison")
+    elif settings.decoding_policy == "explicit" or settings.encoding != "utf-8":
+        if text_decodability != "decodable":
+            raise ValueError("Invalid text decodability in saved comparison")
+    elif text_decodability == "not_applicable":
+        raise ValueError("Invalid text decodability in saved comparison")
+
     return SectionEvidence(
         ordinal,
         span,
@@ -458,6 +477,7 @@ def _section(
         new_label,
         coordinate_status,
         expected_reason,
+        text_decodability,
         edits,
     )
 
@@ -644,11 +664,14 @@ def read_saved(
         or payload["format_version"] != FORMAT_VERSION
     ):
         raise ValueError("Unsupported saved comparison format")
-    if (
-        type(payload["parser_compatibility"]) is not int
-        or payload["parser_compatibility"] != PARSER_COMPATIBILITY
-    ):
+    compat = payload["parser_compatibility"]
+    if type(compat) is not int:
         raise ValueError("Unsupported parser compatibility in saved comparison")
+    if compat != PARSER_COMPATIBILITY:
+        raise ValueError(
+            f"Unsupported parser compatibility {compat} in saved comparison; "
+            "regenerate with 'diffchunk-mcp cli index --patch <patch> --out <file>'"
+        )
     if payload.pop("integrity") != _checksum(payload):
         raise ValueError("Saved comparison integrity mismatch")
     comparison = EvidenceComparison(

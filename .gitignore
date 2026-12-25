@@ -74,6 +74,7 @@ Thumbs.db
 *.diff
 *.patch
 !tests/test_data/*.diff
+!tests/test_data/mixed_encoding/*.patch
 test_output/
 
 # example repos folders for diffs

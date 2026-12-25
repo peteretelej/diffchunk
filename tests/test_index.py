@@ -206,7 +206,7 @@ def test_discovery_and_private_receipt(patch, tmp_path, invoke):
     info = invoke("info")
     assert {"index", "info", "lookup", "list", "chunk"} <= set(info["operations"])
     assert info["response_version"] == 1
-    assert info["parser_compatibility"] == 2
+    assert info["parser_compatibility"] == 3
     assert info["readable_formats"] == info["writable_formats"] == [2]
     assert "evidence_version" not in info
     dest = tmp_path / "comparison.json"
@@ -219,7 +219,7 @@ def test_discovery_and_private_receipt(patch, tmp_path, invoke):
         "--comparison-settings",
         '{"detail":"' + "x" * 3000 + '"}',
     )
-    assert receipt["format_version"] == receipt["parser_compatibility"] == 2
+    assert receipt["format_version"] == 2 and receipt["parser_compatibility"] == 3
     assert receipt["patch_sha256"] == hashlib.sha256(patch.read_bytes()).hexdigest()
     assert receipt["patch_length"] == len(patch.read_bytes())
     assert receipt["counts"] == {
@@ -279,7 +279,7 @@ def test_saved_lifecycle_parity_relocation_and_body_exclusion(
     ]
     receipt = invoke("index", "--patch", patch, "--out", dest, *prep)
     assert receipt["format"] == "diffchunk-comparison"
-    assert receipt["format_version"] == 2 and receipt["parser_compatibility"] == 2
+    assert receipt["format_version"] == 2 and receipt["parser_compatibility"] == 3
     assert receipt["patch_length"] == len(patch.read_bytes())
     assert receipt["counts"] == {
         "sections": 3,
@@ -1509,3 +1509,344 @@ def test_bytes_fresh_process_direct_saved_17_sections_and_stale_resume(tmp_path)
     )
     assert hist_inv.returncode == 0 and not hist_inv.stderr
     assert len(json.loads(hist_inv.stdout)["result"]["sections"]) == 17
+
+
+# Authentic v1.1.1 (format 2, parser_compatibility 2) saved comparison captured at ff7da2e.
+LEGACY_111_PATCH = (
+    b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n"
+    b"@@ -1 +1 @@\n-old\n+new\n"
+)
+LEGACY_111_SNAPSHOT_ID = (
+    "ba1d4bce0974b1cca662ab45a384e9cee01bb2fc2d3f615f10c5690eb1f95660"
+)
+LEGACY_111_SAVED = (
+    b'{"counts":{"edit_blocks":1,"gaps":0,"omissions":0,"sections":1,'
+    b'"unassigned_gaps":0,"unresolved_sides":0},"facts":{"gaps":[],'
+    b'"parser_compatibility":2,"patch_length":77,'
+    b'"patch_sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"sections":[{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":1,"start_line":1},"old":{"end_line":1,"start_line":1}}],'
+    b'"id":1,"kind":"modify","new":{"labels":[{"decoded":"b/app.py","raw":"b/app.py"}],'
+    b'"path":"app.py","present":true,"reason":null,"status":"resolved"},'
+    b'"new_label":null,"new_mode":null,"old":{"labels":[{"decoded":"a/app.py",'
+    b'"raw":"a/app.py"}],"path":"app.py","present":true,"reason":null,"status":"resolved"},'
+    b'"old_label":null,"old_mode":null,"reason":null,'
+    b'"sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"span":{"end":77,"start":0}}],"settings":{"decoding_policy":"auto",'
+    b'"encoding":"utf-8","git_object_format":"unknown","paths":"git"}},'
+    b'"format":"diffchunk-comparison","format_version":2,'
+    b'"integrity":"96ac9a0096be9db48512e0bca1cc0afb62f7ba19edee49d578a6d089c4badf6d",'
+    b'"parser_compatibility":2,"patch_length":77,'
+    b'"patch_sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"provenance":{"comparison_settings":null,"new_revision":"head111",'
+    b'"old_revision":"base111","repository":"example/v111"},'
+    b'"snapshot_id":"ba1d4bce0974b1cca662ab45a384e9cee01bb2fc2d3f615f10c5690eb1f95660"}'
+)
+
+
+def test_stale_v2_parser_compatibility_rejected_without_mutation(tmp_path, invoke):
+    assert len(LEGACY_111_PATCH) == 77
+    assert len(LEGACY_111_SAVED) == 1408
+    patch = tmp_path / "v111.diff"
+    saved = tmp_path / "v111.json"
+    patch.write_bytes(LEGACY_111_PATCH)
+    saved.write_bytes(LEGACY_111_SAVED)
+
+    for op, args in [
+        ("info", ("--file", saved)),
+        ("lookup", ("--file", saved, "--inventory")),
+        (
+            "lookup",
+            (
+                "--bytes",
+                "--file",
+                saved,
+                "--expect-id",
+                LEGACY_111_SNAPSHOT_ID,
+                "--verify-patch",
+                patch,
+                "--section-id",
+                "1",
+            ),
+        ),
+        (
+            "lookup",
+            (
+                "--check-sources",
+                "--file",
+                saved,
+                "--expect-id",
+                LEGACY_111_SNAPSHOT_ID,
+                "--verify-patch",
+                patch,
+                "--section-id",
+                "1",
+            ),
+        ),
+    ]:
+        invoke(op, *args, error="Unsupported parser compatibility 2")
+        invoke(op, *args, error="cli index")
+
+    assert saved.read_bytes() == LEGACY_111_SAVED
+
+    # Boolean parser_compatibility fails cleanly without formatting True into message.
+    bool_record = json.loads(LEGACY_111_SAVED)
+    bool_record["parser_compatibility"] = True
+    bool_saved = tmp_path / "bool_compat.json"
+    bool_saved.write_bytes(canonical(bool_record))
+    invoke(
+        "info",
+        "--file",
+        bool_saved,
+        error="Unsupported parser compatibility in saved comparison",
+    )
+
+
+def test_mixed_encoding_saved_roundtrip_and_direct_vs_saved_parity(tmp_path, invoke):
+    fixture_dir = DATA / "mixed_encoding"
+    patch_path = fixture_dir / "mixed.patch"
+    dest = tmp_path / "mixed.json"
+
+    receipt = invoke(
+        "index",
+        "--patch",
+        patch_path,
+        "--out",
+        dest,
+        "--paths",
+        "literal",
+        "--git-object-format",
+        "sha1",
+    )
+    assert receipt["format_version"] == 2 and receipt["parser_compatibility"] == 3
+    assert receipt["counts"] == {
+        "sections": 3,
+        "edit_blocks": 3,
+        "omissions": 0,
+        "unresolved_sides": 0,
+        "gaps": 0,
+        "unassigned_gaps": 0,
+    }
+    raw_saved = dest.read_bytes()
+    assert b"caf\xc3\xa9" not in raw_saved
+    assert b"price" not in raw_saved
+    assert (fixture_dir / "new" / "c.txt").read_bytes() not in raw_saved
+
+    moved = dest.rename(tmp_path / "mixed_moved.json")
+    sid = receipt["snapshot_id"]
+
+    direct_inv = invoke(
+        "lookup",
+        "--patch",
+        patch_path,
+        "--paths",
+        "literal",
+        "--git-object-format",
+        "sha1",
+        "--inventory",
+    )
+    saved_inv = invoke(
+        "lookup",
+        "--file",
+        moved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch_path,
+        "--inventory",
+    )
+    assert saved_inv == direct_inv
+    assert [s["text_decodability"] for s in saved_inv["sections"]] == [
+        "decodable",
+        "undecodable",
+        "undecodable",
+    ]
+
+    direct_detail = invoke(
+        "lookup",
+        "--patch",
+        patch_path,
+        "--paths",
+        "literal",
+        "--git-object-format",
+        "sha1",
+        "--section-id",
+        "2",
+    )
+    saved_detail = invoke(
+        "lookup",
+        "--file",
+        moved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch_path,
+        "--section-id",
+        "2",
+    )
+    assert saved_detail == direct_detail
+    assert saved_detail["sections"][0]["text_decodability"] == "undecodable"
+
+    # --bytes fragments stay compact without text_decodability.
+    bytes_res = invoke(
+        "lookup",
+        "--bytes",
+        "--file",
+        moved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch_path,
+        "--section-id",
+        "2",
+    )
+    assert "text_decodability" not in bytes_res["sections"][0]
+
+    # --check-sources parity across direct and saved on Shift-JIS section 3.
+    direct_agree = invoke(
+        "lookup",
+        "--check-sources",
+        "--patch",
+        patch_path,
+        "--paths",
+        "literal",
+        "--git-object-format",
+        "sha1",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "3",
+        "--old-file",
+        fixture_dir / "old" / "c.txt",
+        "--new-file",
+        fixture_dir / "new" / "c.txt",
+    )
+    saved_agree = invoke(
+        "lookup",
+        "--check-sources",
+        "--file",
+        moved,
+        "--expect-id",
+        sid,
+        "--verify-patch",
+        patch_path,
+        "--section-id",
+        "3",
+        "--old-file",
+        fixture_dir / "old" / "c.txt",
+        "--new-file",
+        fixture_dir / "new" / "c.txt",
+    )
+    assert saved_agree == direct_agree
+    assert saved_agree["section"]["text_decodability"] == "undecodable"
+    assert saved_agree["transformation"] == {"status": "agreement", "reason": None}
+    assert saved_agree["git_blobs"]["old"]["status"] == "match"
+    assert saved_agree["git_blobs"]["new"]["status"] == "match"
+
+
+def test_saved_text_decodability_validation_and_tamper_detection(
+    patch, tmp_path, invoke
+):
+    dest = tmp_path / "td.json"
+    rec = invoke("index", "--patch", patch, "--out", dest, "--paths", "git")
+    original = dest.read_bytes()
+
+    def mutate(fn, err):
+        record = json.loads(original)
+        fn(record)
+        dest.write_bytes(_rehash(record))
+        invoke("info", "--file", dest, error=err)
+
+    # Missing text_decodability key.
+    mutate(
+        lambda r: r["facts"]["sections"][0].pop("text_decodability"),
+        "Invalid section evidence fields",
+    )
+    # Unknown or non-string text_decodability.
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__("text_decodability", "partial"),
+        "Invalid text decodability",
+    )
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__("text_decodability", True),
+        "Invalid text decodability",
+    )
+    # not_applicable on available section with edits.
+    mutate(
+        lambda r: r["facts"]["sections"][0].__setitem__(
+            "text_decodability", "not_applicable"
+        ),
+        "Invalid text decodability",
+    )
+    # decodable/undecodable on unavailable (binary) or zero-edit (mode) section.
+    for bad_td in ("decodable", "undecodable"):
+        mutate(
+            lambda r, td=bad_td: r["facts"]["sections"][0].update(
+                {
+                    "binary": True,
+                    "coordinate_status": "unavailable",
+                    "reason": "binary",
+                    "edits": None,
+                    "text_decodability": td,
+                }
+            ),
+            "Invalid text decodability",
+        )
+        mutate(
+            lambda r, td=bad_td: r["facts"]["sections"][0].update(
+                {
+                    "kind": "mode",
+                    "old_mode": "100644",
+                    "new_mode": "100755",
+                    "edits": [],
+                    "text_decodability": td,
+                }
+            ),
+            "Invalid text decodability",
+        )
+    # undecodable on explicit patch or auto UTF-16 patch.
+    explicit_dest = tmp_path / "explicit.json"
+    invoke(
+        "index",
+        "--patch",
+        patch,
+        "--out",
+        explicit_dest,
+        "--paths",
+        "git",
+        "--encoding",
+        "cp1252",
+    )
+    exp_rec = json.loads(explicit_dest.read_bytes())
+    exp_rec["facts"]["sections"][0]["text_decodability"] = "undecodable"
+    explicit_dest.write_bytes(_rehash(exp_rec))
+    invoke("info", "--file", explicit_dest, error="Invalid text decodability")
+
+    utf16_patch = tmp_path / "utf16_td.diff"
+    utf16_patch.write_bytes(section("one").encode("utf-16"))
+    utf16_dest = tmp_path / "utf16_td.json"
+    invoke("index", "--patch", utf16_patch, "--out", utf16_dest, "--paths", "git")
+    u16_rec = json.loads(utf16_dest.read_bytes())
+    u16_rec["facts"]["sections"][0]["text_decodability"] = "undecodable"
+    utf16_dest.write_bytes(_rehash(u16_rec))
+    invoke("info", "--file", utf16_dest, error="Invalid text decodability")
+
+    # Flipping decodable -> undecodable on raw auto UTF-8 fails closed on require_body=True.
+    flipped = json.loads(original)
+    flipped["facts"]["sections"][0]["text_decodability"] = "undecodable"
+    dest.write_bytes(_rehash(flipped))
+    tampered_id = flipped["snapshot_id"]
+    assert tampered_id != rec["snapshot_id"]
+    invoke(
+        "lookup",
+        "--bytes",
+        "--file",
+        dest,
+        "--expect-id",
+        tampered_id,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        error="Replayed patch facts do not match",
+    )

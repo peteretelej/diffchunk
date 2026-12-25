@@ -3,6 +3,7 @@
 import hashlib
 import os
 from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
@@ -1005,3 +1006,95 @@ def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
             encode_response=lambda result: _encode_response("lookup", result, False),
             expected_id="0" * 64,
         )
+
+
+def test_mixed_encoding_fixture_agreement_and_encoding_transitions():
+    fixture_dir = Path(__file__).parent / "test_data" / "mixed_encoding"
+    raw = (fixture_dir / "mixed.patch").read_bytes()
+    ev = _extract(raw, paths="literal", git_object_format="sha1")
+
+    for section_id, filename, expected_td in [
+        (1, "a.txt", "decodable"),
+        (2, "b.txt", "undecodable"),
+        (3, "c.txt", "undecodable"),
+    ]:
+        old_bytes = (fixture_dir / "old" / filename).read_bytes()
+        new_bytes = (fixture_dir / "new" / filename).read_bytes()
+        assert ev.facts.sections[section_id - 1].text_decodability == expected_td
+        res = check_section_agreement(
+            ev, section_id, supplied_present(old_bytes), supplied_present(new_bytes)
+        )
+        assert res.transformation.status == "agreement"
+        assert res.old_blob.status == "match"
+        assert res.new_blob.status == "match"
+
+        # Mutated single byte in new source mismatches both transformation and blob.
+        mutated = bytes([new_bytes[0] ^ 0x01]) + new_bytes[1:]
+        bad = check_section_agreement(
+            ev, section_id, supplied_present(old_bytes), supplied_present(mutated)
+        )
+        assert bad.transformation.status == "mismatch"
+        assert bad.new_blob.status == "mismatch"
+
+    # Same-file encoding transitions (cp1252 -> utf-8, shift_jis -> utf-8) under auto.
+    for old_bytes, new_bytes in [
+        ("“price €”\n".encode("cp1252"), "“price €”\n".encode()),
+        ("日本語表\n".encode("shift_jis"), "日本語表\n".encode()),
+    ]:
+        trans_patch = (
+            (
+                f"diff --git a/t.txt b/t.txt\n"
+                f"index {_blob_id(old_bytes)}..{_blob_id(new_bytes)} 100644\n"
+                f"--- a/t.txt\n+++ b/t.txt\n@@ -1 +1 @@\n-"
+            ).encode("ascii")
+            + old_bytes
+            + b"+"
+            + new_bytes
+        )
+        trans_ev = _extract(trans_patch, git_object_format="sha1")
+        assert trans_ev.facts.sections[0].text_decodability == "undecodable"
+        trans_res = check_section_agreement(
+            trans_ev, 1, supplied_present(old_bytes), supplied_present(new_bytes)
+        )
+        assert trans_res.transformation.status == "agreement"
+        assert trans_res.old_blob.status == "match"
+        assert trans_res.new_blob.status == "match"
+
+    # Explicit uniform cp1252 and shift_jis patches retain raw source bytes for agreement.
+    for codec, old_text, new_text in [
+        ("cp1252", "old €\n", "“price €”\n"),
+        ("shift_jis", "古い表\n", "日本語表\n"),
+    ]:
+        old_bytes = old_text.encode(codec)
+        new_bytes = new_text.encode(codec)
+        uniform_patch = (
+            f"diff --git a/u.txt b/u.txt\n"
+            f"index {_blob_id(old_bytes)}..{_blob_id(new_bytes)} 100644\n"
+            f"--- a/u.txt\n+++ b/u.txt\n@@ -1 +1 @@\n"
+            f"-{old_text}+{new_text}"
+        ).encode(codec)
+        uni_ev = _extract(uniform_patch, encoding=codec, git_object_format="sha1")
+        assert uni_ev.facts.sections[0].text_decodability == "decodable"
+        uni_res = check_section_agreement(
+            uni_ev, 1, supplied_present(old_bytes), supplied_present(new_bytes)
+        )
+        assert uni_res.transformation.status == "agreement"
+        assert uni_res.old_blob.status == "match"
+        assert uni_res.new_blob.status == "match"
+
+    # UTF-32 transport still returns unproven_source_encoding while blobs still match.
+    old_u = b"old\n"
+    new_u = b"new\n"
+    utf32_raw = (
+        f"diff --git a/u32.txt b/u32.txt\n"
+        f"index {_blob_id(old_u)}..{_blob_id(new_u)} 100644\n"
+        f"--- a/u32.txt\n+++ b/u32.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    ).encode("utf-32")
+    u32_ev = _extract(utf32_raw, git_object_format="sha1")
+    u32_res = check_section_agreement(
+        u32_ev, 1, supplied_present(old_u), supplied_present(new_u)
+    )
+    assert u32_res.transformation.status == "insufficient_evidence"
+    assert u32_res.transformation.reason == "unproven_source_encoding"
+    assert u32_res.old_blob.status == "match"
+    assert u32_res.new_blob.status == "match"

@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
 
-PARSER_COMPATIBILITY = 2
+PARSER_COMPATIBILITY = 3
 
 SectionKind = Literal["add", "delete", "modify", "rename", "copy", "mode"]
 PathSemantics = Literal["git", "literal", "unknown"]
@@ -16,23 +16,67 @@ GitObjectFormat = Literal["sha1", "sha256", "unknown"]
 Terminator = Literal["lf", "crlf", "none"]
 Operation = Literal["context", "remove", "add"]
 GapKind = Literal["bom", "preamble", "signature", "unassigned"]
+TextDecodability = Literal["decodable", "undecodable", "not_applicable"]
 
 EMPTY_BLOBS: dict[Literal["sha1", "sha256"], str] = {
     "sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
     "sha256": "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
 }
 
-SUPPORTED_CODECS: dict[str, tuple[int, bytes | None]] = {
-    "utf-8": (1, codecs.BOM_UTF8),
-    "ascii": (1, None),
-    "iso8859-1": (1, None),
+ASCII_SUPERSET_CODECS: frozenset[str] = frozenset(
+    {
+        "utf-8",
+        "ascii",
+        "iso8859-1",
+        "iso8859-2",
+        "iso8859-3",
+        "iso8859-4",
+        "iso8859-5",
+        "iso8859-6",
+        "iso8859-7",
+        "iso8859-8",
+        "iso8859-9",
+        "iso8859-10",
+        "iso8859-11",
+        "iso8859-13",
+        "iso8859-14",
+        "iso8859-15",
+        "iso8859-16",
+        "cp1250",
+        "cp1251",
+        "cp1252",
+        "cp1253",
+        "cp1254",
+        "cp1255",
+        "cp1256",
+        "cp1257",
+        "cp1258",
+        "shift_jis",
+        "cp932",
+        "euc_jp",
+        "euc_kr",
+        "gbk",
+        "gb18030",
+        "big5",
+        "koi8-r",
+        "koi8-u",
+    }
+)
+
+TRANSPORT_CODECS: dict[str, tuple[int, bytes]] = {
     "utf-16-le": (2, codecs.BOM_UTF16_LE),
     "utf-16-be": (2, codecs.BOM_UTF16_BE),
     "utf-32-le": (4, codecs.BOM_UTF32_LE),
     "utf-32-be": (4, codecs.BOM_UTF32_BE),
 }
 
-ASCII_COMPATIBLE_CODECS = frozenset({"utf-8", "ascii", "iso8859-1"})
+SUPPORTED_CODECS: dict[str, tuple[int, bytes | None]] = {
+    **{
+        name: (1, codecs.BOM_UTF8 if name == "utf-8" else None)
+        for name in ASCII_SUPERSET_CODECS
+    },
+    **TRANSPORT_CODECS,
+}
 
 
 @dataclass(frozen=True)
@@ -105,6 +149,7 @@ class SectionEvidence:
     new_label: GitLabel | None
     coordinate_status: Literal["available", "unavailable"]
     reason: str | None
+    text_decodability: TextDecodability
     edits: tuple[EditBlock, ...] | None
 
     @property
@@ -211,9 +256,28 @@ def _auto_codec(data: bytes) -> str:
     return "utf-8"
 
 
+def resolve_content_codec(requested: str) -> str:
+    """Resolve and validate an ASCII-superset codec for section text decoding."""
+    if not isinstance(requested, str) or not requested.strip() or "\0" in requested:
+        raise ValueError("Unknown content encoding")
+    try:
+        name = codecs.lookup(requested).name
+    except LookupError:
+        raise ValueError("Unknown content encoding") from None
+    if name == "utf-7":
+        raise ValueError("UTF-7 encoding is unsupported")
+    if name == "utf-8-sig":
+        name = "utf-8"
+    if name not in ASCII_SUPERSET_CODECS:
+        raise ValueError("Unsupported content encoding for section text decoding")
+    return name
+
+
 def _resolve_encoding(
     data: bytes, requested: str
 ) -> tuple[str, Literal["auto", "explicit"]]:
+    if not isinstance(requested, str) or not requested.strip() or "\0" in requested:
+        raise ValueError("Cannot decode patch with the selected encoding")
     if requested == "auto":
         return _auto_codec(data), "auto"
     try:
@@ -235,16 +299,64 @@ def _resolve_encoding(
             name = f"{name}-le" if sys.byteorder == "little" else f"{name}-be"
     if name not in SUPPORTED_CODECS:
         raise ValueError(
-            "Unsupported patch encoding for exact comparison; use UTF-8, UTF-16, UTF-32, ASCII, or ISO-8859-1"
+            "Unsupported patch encoding for exact comparison; run 'diffchunk-mcp cli info' for supported encodings"
         )
     return name, "explicit"
 
 
+def event_content_span(event: HunkEvent, width: int) -> ByteRange:
+    """Return the raw content byte range of a hunk event excluding line terminator."""
+    if event.no_newline_old or event.no_newline_new:
+        strip_bytes = width if event.terminator in ("lf", "crlf") else 0
+    elif event.terminator == "crlf":
+        strip_bytes = 2 * width
+    elif event.terminator == "lf":
+        strip_bytes = width
+    else:
+        strip_bytes = 0
+    return ByteRange(event.payload.start, event.payload.end - strip_bytes)
+
+
 def _physical_lines(
-    data: bytes, codec: str, start: int, width: int
-) -> tuple[list[str], list[_PhysicalLine]]:
-    lines: list[str] = []
+    data: bytes, settings: EvidenceSettings, start: int, width: int
+) -> tuple[list[bytes], list[_PhysicalLine]]:
+    if start >= len(data):
+        return [], []
+    lines: list[bytes] = []
     extents: list[_PhysicalLine] = []
+    codec = settings.encoding
+    if width == 1:
+        explicit = settings.decoding_policy == "explicit"
+        raw_parts = data[start:].split(b"\n")
+        ends_with_lf = data.endswith(b"\n")
+        if ends_with_lf:
+            raw_parts.pop()
+        last_idx = len(raw_parts) - 1
+        pos = start
+        for idx, part in enumerate(raw_parts):
+            terminated = ends_with_lf or idx < last_idx
+            line_end = pos + len(part) + (1 if terminated else 0)
+            if terminated and part.endswith(b"\r"):
+                terminator: Terminator = "crlf"
+                content = part[:-1]
+            elif terminated:
+                terminator = "lf"
+                content = part
+            else:
+                terminator = "none"
+                content = part
+            if explicit:
+                try:
+                    content.decode(codec)
+                except UnicodeDecodeError:
+                    raise ValueError(
+                        "Cannot decode patch with the selected encoding"
+                    ) from None
+            lines.append(content)
+            extents.append(_PhysicalLine(ByteRange(pos, line_end), pos + 1, terminator))
+            pos = line_end
+        return lines, extents
+
     lf = "\n".encode(codec)
     cr = "\r".encode(codec)
     while start < len(data):
@@ -252,7 +364,7 @@ def _physical_lines(
         while newline != -1 and (newline - start) % width:
             newline = data.find(lf, newline + 1)
         end = len(data) if newline < 0 else newline + width
-        terminator: Terminator = "none" if newline < 0 else "lf"
+        terminator = "none" if newline < 0 else "lf"
         content_end = end if newline < 0 else newline
         if newline >= start + width and data[newline - width : newline] == cr:
             terminator = "crlf"
@@ -261,37 +373,40 @@ def _physical_lines(
             text = data[start:content_end].decode(codec)
         except UnicodeDecodeError:
             raise ValueError("Cannot decode patch with the selected encoding") from None
-        lines.append(text)
+        lines.append(text.encode("utf-8"))
         extents.append(_PhysicalLine(ByteRange(start, end), start + width, terminator))
         start = end
     return lines, extents
 
 
-_QUOTED_PATH = re.compile(r'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
-_ESCAPE = re.compile(r"(?:\\[0-3][0-7]{2})+|\\.")
-_ESCAPES = dict(zip('abfnrtv"\\', '\a\b\f\n\r\t\v"\\'))
+_QUOTED_PATH = re.compile(rb'"(?:[^"\\]|\\(?:[abfnrtv"\\]|[0-3][0-7]{2}))*"')
+_ESCAPE = re.compile(rb"(?:\\[0-3][0-7]{2})+|\\.")
+_ESCAPES: dict[int, bytes] = dict(
+    zip(b'abfnrtv"\\', (bytes([byte]) for byte in b'\a\b\f\n\r\t\v"\\'))
+)
+_INVALID_UNQUOTED_GIT_PATH_BYTES = frozenset(b'"\\\a\b\f\n\r\t\v')
 
 
-def _path_octets(raw: str, git: bool) -> bytes:
-    if raw.startswith('"'):
+def _path_octets(raw: bytes, git: bool) -> bytes:
+    if raw.startswith(b'"'):
         if not _QUOTED_PATH.fullmatch(raw):
             raise ValueError("Invalid quoted patch path")
         pieces: list[bytes] = []
         end = 1
         for match in _ESCAPE.finditer(raw, 1, len(raw) - 1):
-            pieces.append(raw[end : match.start()].encode("utf-8"))
+            pieces.append(raw[end : match.start()])
             value = match[0]
-            if value[1].isdigit():
-                pieces.append(bytes(int(code, 8) for code in value[1:].split("\\")))
+            if value[1:2].isdigit():
+                pieces.append(bytes(int(code, 8) for code in value[1:].split(b"\\")))
             else:
-                pieces.append(_ESCAPES[value[1]].encode("ascii"))
+                pieces.append(_ESCAPES[value[1]])
             end = match.end()
-        pieces.append(raw[end:-1].encode("utf-8"))
+        pieces.append(raw[end:-1])
         path = b"".join(pieces)
     else:
-        if git and any(char in raw for char in '"\\\a\b\f\n\r\t\v'):
+        if git and any(byte in _INVALID_UNQUOTED_GIT_PATH_BYTES for byte in raw):
             raise ValueError("Invalid unquoted Git path")
-        path = raw.encode("utf-8")
+        path = raw
     if not path or b"\0" in path:
         raise ValueError("Invalid patch path")
     return path
@@ -306,18 +421,22 @@ class _Label:
 _LabelPair = tuple[_Label, _Label]
 
 
-def _label(raw: str, git: bool, marker: bool = False) -> _Label:
-    if marker and raw == "/dev/null":
-        return _Label(PathLabel(raw, raw), None)
+def _label(raw: bytes, git: bool, marker: bool = False) -> _Label:
+    if marker and raw == b"/dev/null":
+        return _Label(PathLabel("/dev/null", "/dev/null"), None)
     path = _path_octets(raw, git)
     try:
-        decoded = path.decode("utf-8")
+        raw_str = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raw_str = raw.decode("utf-8", errors="backslashreplace")
+    try:
+        decoded: str | None = path.decode("utf-8")
     except UnicodeDecodeError:
         decoded = None
-    return _Label(PathLabel(raw, decoded), path)
+    return _Label(PathLabel(raw_str, decoded), path)
 
 
-def _pair_splits(raw: str, separator: str) -> Iterator[tuple[str, str]]:
+def _pair_splits(raw: bytes, separator: bytes) -> Iterator[tuple[bytes, bytes]]:
     start = 0
     while (split := raw.find(separator, start)) != -1:
         # A filename ending in " and" can share a space with the separator.
@@ -325,7 +444,9 @@ def _pair_splits(raw: str, separator: str) -> Iterator[tuple[str, str]]:
         yield raw[:split], raw[split + len(separator) :]
 
 
-def _label_pairs(raw: str, separator: str, marker: bool = False) -> list[_LabelPair]:
+def _label_pairs(
+    raw: bytes, separator: bytes, marker: bool = False
+) -> list[_LabelPair]:
     pairs = []
     for left, right in _pair_splits(raw, separator):
         try:
@@ -517,10 +638,10 @@ def _evidence_paths(
 
 
 _HUNK = re.compile(
-    r"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?:[ \t].*)?"
+    rb"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?:[ \t].*)?"
 )
-_NO_NEWLINE = "\\ No newline at end of file"
-_OPERATIONS: dict[str, Operation] = {" ": "context", "-": "remove", "+": "add"}
+_NO_NEWLINE = b"\\ No newline at end of file"
+_OPERATIONS: dict[bytes, Operation] = {b" ": "context", b"-": "remove", b"+": "add"}
 
 
 @dataclass(frozen=True)
@@ -540,7 +661,7 @@ def _hunk_evidence(
 ) -> tuple[HunkEvidence, ...]:
     body_lines = {index for hunk in hunks for _, index, _ in hunk.events}
     framing_reason = None
-    if patch.settings.encoding not in ASCII_COMPATIBLE_CODECS:
+    if patch.settings.encoding not in ASCII_SUPERSET_CODECS:
         framing_reason = "unproven_source_encoding"
     elif any(
         patch.lines[index].terminator != "lf"
@@ -609,7 +730,7 @@ def _hunk_evidence(
 
 
 def _hunk(
-    lines: list[str], i: int, hunks: list[_CountedHunk]
+    lines: list[bytes], i: int, hunks: list[_CountedHunk]
 ) -> tuple[int, list[EditBlock], tuple[int, int], tuple[int, int]]:
     match = _HUNK.fullmatch(lines[i])
     if not match:
@@ -653,13 +774,15 @@ def _hunk(
             previous_body = False
             annotate()
         elif prefix in _OPERATIONS:
-            if (prefix != "+" and old >= old_end) or (prefix != "-" and new >= new_end):
+            if (prefix != b"+" and old >= old_end) or (
+                prefix != b"-" and new >= new_end
+            ):
                 raise ValueError("Hunk exceeds its declared length")
-            if prefix == " ":
+            if prefix == b" ":
                 finish_block()
                 old += 1
                 new += 1
-            elif prefix == "-":
+            elif prefix == b"-":
                 if run_old is None:
                     run_old = old
                 old += 1
@@ -682,9 +805,9 @@ def _hunk(
     return i, blocks, starts, ends
 
 
-_MODE = re.compile(r"(old mode|new mode|new file mode|deleted file mode) ([0-7]{6})")
-_INDEX = re.compile(r"index ([^ .]+)\.\.([^ .]+)(?: ([0-7]{6}))?")
-_SIMILARITY = re.compile(r"(similarity|dissimilarity) index ([0-9]{1,2}|100)%")
+_MODE = re.compile(rb"(old mode|new mode|new file mode|deleted file mode) ([0-7]{6})")
+_INDEX = re.compile(rb"index ([^ .\0\r]+)\.\.([^ .\0\r]+)(?: ([0-7]{6}))?")
+_SIMILARITY = re.compile(rb"(similarity|dissimilarity) index ([0-9]{1,2}|100)%")
 
 
 def classify_git_label(
@@ -739,36 +862,35 @@ def is_known_empty_file(
     )
 
 
-_GIT_BASE85_RECORD = re.compile(r"[A-Za-z][0-9A-Za-z!#$%&()*+;<=>?@^_`{|}~-]{5,65}")
+_GIT_BASE85_RECORD = re.compile(rb"[A-Za-z][0-9A-Za-z!#$%&()*+;<=>?@^_`{|}~-]{5,65}")
+_BINARY_BLOCK_HEADER = re.compile(rb"(?:literal|delta) [0-9]+")
 
 
-def _valid_binary_record(record: str) -> bool:
+def _valid_binary_record(record: bytes) -> bool:
     if not _GIT_BASE85_RECORD.fullmatch(record):
         return False
     indicator = record[0]
     size = (
-        ord(indicator) - ord("A") + 1
-        if indicator <= "Z"
-        else ord(indicator) - ord("a") + 27
+        indicator - ord("A") + 1 if indicator <= ord("Z") else indicator - ord("a") + 27
     )
     return len(record) - 1 == 5 * ((size + 3) // 4)
 
 
-def _binary_body(lines: list[str], i: int) -> int:
+def _binary_body(lines: list[bytes], i: int) -> int:
     blocks = 0
-    while i < len(lines) and re.fullmatch(r"(?:literal|delta) [0-9]+", lines[i]):
+    while i < len(lines) and _BINARY_BLOCK_HEADER.fullmatch(lines[i]):
         blocks += 1
         if blocks > 2:
             raise ValueError("Too many blocks in Git binary patch")
         i += 1
         start = i
-        while i < len(lines) and lines[i] and not lines[i].startswith("diff "):
+        while i < len(lines) and lines[i] and not lines[i].startswith(b"diff "):
             if not _valid_binary_record(lines[i]):
                 raise ValueError("Malformed Git binary patch body")
             i += 1
         if i == start:
             raise ValueError("Empty Git binary patch body")
-        if i < len(lines) and lines[i] == "":
+        if i < len(lines) and lines[i] == b"":
             i += 1
         else:
             raise ValueError("Missing blank terminator in Git binary patch")
@@ -777,15 +899,38 @@ def _binary_body(lines: list[str], i: int) -> int:
     return i
 
 
+def _section_text_decodability(
+    patch: _EvidenceInput,
+    coordinate_status: Literal["available", "unavailable"],
+    events: tuple[HunkEvidence, ...],
+) -> TextDecodability:
+    if coordinate_status == "unavailable" or not events:
+        return "not_applicable"
+    if (
+        patch.settings.decoding_policy == "explicit"
+        or patch.settings.encoding in TRANSPORT_CODECS
+    ):
+        return "decodable"
+    view = memoryview(patch.data)
+    for hunk in events:
+        for event in hunk.events:
+            span = event_content_span(event, 1)
+            try:
+                codecs.utf_8_decode(view[span.start : span.end], "strict", True)
+            except UnicodeDecodeError:
+                return "undecodable"
+    return "decodable"
+
+
 def _section(
-    lines: list[str], i: int, ordinal: int, patch: _EvidenceInput
+    lines: list[bytes], i: int, ordinal: int, patch: _EvidenceInput
 ) -> tuple[int, SectionEvidence, tuple[HunkEvidence, ...]]:
     start = i
     hunks: list[_CountedHunk] = []
-    git = lines[i].startswith("diff --git ")
+    git = lines[i].startswith(b"diff --git ")
     pairs: list[_LabelPair] = []
     if git:
-        pairs = _label_pairs(lines[i][len("diff --git ") :], " ")
+        pairs = _label_pairs(lines[i][len(b"diff --git ") :], b" ")
         i += 1
     modes: dict[str, str] = {}
     extended: dict[str, _Label] = {}
@@ -802,22 +947,22 @@ def _section(
 
     while i < len(lines):
         line = lines[i]
-        if line.startswith("diff ") or line in ("", "-- "):
+        if line.startswith(b"diff ") or line in (b"", b"-- "):
             break
-        if line.startswith("--- "):
+        if line.startswith(b"--- "):
             if markers is not None or last_ends is not None or binary:
                 if git:
                     raise ValueError("Missing Git section boundary or overlong hunk")
                 break
-            if i + 1 == len(lines) or not lines[i + 1].startswith("+++ "):
+            if i + 1 == len(lines) or not lines[i + 1].startswith(b"+++ "):
                 raise ValueError("Unpaired unified file markers")
             markers = (
-                _label(line[4:].split("\t", 1)[0], git, marker=True),
-                _label(lines[i + 1][4:].split("\t", 1)[0], git, marker=True),
+                _label(line[4:].split(b"\t", 1)[0], git, marker=True),
+                _label(lines[i + 1][4:].split(b"\t", 1)[0], git, marker=True),
             )
             i += 2
             continue
-        if line.startswith("@@") and markers is not None and not binary:
+        if line.startswith(b"@@") and markers is not None and not binary:
             i, blocks, starts, ends = _hunk(lines, i, hunks)
             if last_ends is not None and (
                 starts[0] < last_ends[0] or starts[1] < last_ends[1]
@@ -838,31 +983,39 @@ def _section(
         index = _INDEX.fullmatch(line)
         similarity_match = _SIMILARITY.fullmatch(line)
         if mode:
-            if mode[1] in modes:
+            mode_key = mode[1].decode("ascii")
+            if mode_key in modes:
                 raise ValueError("Repeated Git mode")
-            modes[mode[1]] = mode[2]
+            modes[mode_key] = mode[2].decode("ascii")
         elif index:
             if index_labels is not None:
                 raise ValueError("Repeated Git index metadata")
-            index_labels = index[1], index[2]
-            index_mode = index[3]
+            try:
+                index_labels = index[1].decode("utf-8"), index[2].decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("Unrecognized Git section metadata") from None
+            index_mode = index[3].decode("ascii") if index[3] is not None else None
         elif similarity_match:
             if similarity is not None:
                 raise ValueError("Repeated Git similarity metadata")
             similarity = int(similarity_match[2])
-            if similarity_match[1] == "dissimilarity":
+            if similarity_match[1] == b"dissimilarity":
                 similarity = 100 - similarity
-        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
-            operation, direction, path = line.split(" ", 2)
-            name = f"{operation} {direction}"
+        elif line.startswith(
+            (b"rename from ", b"rename to ", b"copy from ", b"copy to ")
+        ):
+            operation_bytes, direction_bytes, path_bytes = line.split(b" ", 2)
+            name = (
+                f"{operation_bytes.decode('ascii')} {direction_bytes.decode('ascii')}"
+            )
             if name in extended:
                 raise ValueError("Repeated Git path metadata")
-            extended[name] = _label(path, True)
-        elif line.startswith("Binary files ") and line.endswith(" differ"):
-            labels = line[len("Binary files ") : -len(" differ")]
-            binary_pairs = _label_pairs(labels, " and ", marker=True)
+            extended[name] = _label(path_bytes, True)
+        elif line.startswith(b"Binary files ") and line.endswith(b" differ"):
+            labels = line[len(b"Binary files ") : -len(b" differ")]
+            binary_pairs = _label_pairs(labels, b" and ", marker=True)
             binary = True
-        elif line == "GIT binary patch":
+        elif line == b"GIT binary patch":
             binary = True
             i = _binary_body(lines, i + 1)
             break
@@ -991,6 +1144,7 @@ def _section(
     coordinate_status: Literal["available", "unavailable"] = (
         "available" if reason is None else "unavailable"
     )
+    text_decodability = _section_text_decodability(patch, coordinate_status, events)
     span = patch.span(start, i)
     section = SectionEvidence(
         ordinal,
@@ -1006,26 +1160,27 @@ def _section(
         new_label,
         coordinate_status,
         reason,
+        text_decodability,
         tuple(edits) if coordinate_status == "available" else None,
     )
     return i, section, events
 
 
-def _preamble_end(lines: list[str]) -> int:
+def _preamble_end(lines: list[bytes]) -> int:
     i = 0
-    if lines and lines[0].startswith("commit "):
+    if lines and lines[0].startswith(b"commit "):
         i += 1
         while i < len(lines) and (
             not lines[i]
             or lines[i].startswith(
                 (
-                    "Author: ",
-                    "Date: ",
-                    "Merge: ",
-                    "Commit: ",
-                    "AuthorDate: ",
-                    "CommitDate: ",
-                    "    ",
+                    b"Author: ",
+                    b"Date: ",
+                    b"Merge: ",
+                    b"Commit: ",
+                    b"AuthorDate: ",
+                    b"CommitDate: ",
+                    b"    ",
                 )
             )
         ):
@@ -1035,8 +1190,8 @@ def _preamble_end(lines: list[str]) -> int:
     return i
 
 
-_GIT_SHOW_COMMIT = re.compile(r"commit [0-9a-fA-F]{3,64}(?: \(.*\))?")
-_GIT_SIGNATURE_VERSION = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*")
+_GIT_SHOW_COMMIT = re.compile(rb"commit [0-9a-fA-F]{3,64}(?: \(.*\))?")
+_GIT_SIGNATURE_VERSION = re.compile(rb"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*")
 
 
 def _extract_with_settings(
@@ -1044,7 +1199,7 @@ def _extract_with_settings(
 ) -> ComparisonEvidence:
     width, bom = SUPPORTED_CODECS[settings.encoding]
     bom_length = len(bom) if bom is not None and data.startswith(bom) else 0
-    lines, extents = _physical_lines(data, settings.encoding, bom_length, width)
+    lines, extents = _physical_lines(data, settings, bom_length, width)
     patch = _EvidenceInput(data, settings, extents)
     gaps: list[PatchGap] = []
     if bom_length:
@@ -1056,13 +1211,13 @@ def _extract_with_settings(
     sections: list[SectionEvidence] = []
     hunks: list[tuple[HunkEvidence, ...]] = []
     while i < len(lines):
-        if lines[i] == "":
+        if lines[i] == b"":
             start = i
-            while i < len(lines) and lines[i] == "":
+            while i < len(lines) and lines[i] == b"":
                 i += 1
             gaps.append(PatchGap(patch.span(start, i), "unassigned"))
             continue
-        if sections and lines[i] == "-- ":
+        if sections and lines[i] == b"-- ":
             if (
                 i + 1 >= len(lines)
                 or not _GIT_SIGNATURE_VERSION.fullmatch(lines[i + 1])
@@ -1073,7 +1228,7 @@ def _extract_with_settings(
                 raise ValueError("Uncertain comparison trailer")
             gaps.append(PatchGap(patch.span(i, len(lines)), "signature"))
             break
-        if not lines[i].startswith(("diff --git ", "--- ")):
+        if not lines[i].startswith((b"diff --git ", b"--- ")):
             raise ValueError("Unrecognized or unsupported comparison section boundary")
         i, section, events = _section(lines, i, len(sections) + 1, patch)
         sections.append(section)

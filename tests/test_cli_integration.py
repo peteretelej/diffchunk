@@ -76,7 +76,7 @@ def test_one_shot_info_help_and_module_boundary():
             "response_version": 1,
             "readable_formats": [2],
             "writable_formats": [2],
-            "parser_compatibility": 2,
+            "parser_compatibility": 3,
             "path_semantics": ["git", "literal", "unknown"],
             "git_object_formats": ["sha1", "sha256", "unknown"],
             "projections": ["inventory", "detail", "bytes", "agreement"],

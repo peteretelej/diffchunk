@@ -4,12 +4,17 @@ from pathlib import Path
 import pytest
 
 from src.comparison import (
+    ASCII_SUPERSET_CODECS,
+    SUPPORTED_CODECS,
+    TRANSPORT_CODECS,
     ByteRange,
     EditBlock,
     EvidenceSettings,
     LineRange,
+    event_content_span,
     extract_evidence,
     replay_evidence,
+    resolve_content_codec,
 )
 
 DATA = Path(__file__).parent / "test_data"
@@ -49,7 +54,7 @@ def test_rename_and_repeated_literal_paths():
     )
     facts = extract(text)
     assert facts.patch_sha256 == hashlib.sha256(text.encode()).hexdigest()
-    assert facts.parser_compatibility == 2
+    assert facts.parser_compatibility == 3
     assert facts.omissions == 0
     assert [(s.id, s.kind, s.old.path, s.new.path) for s in facts.sections] == [
         (1, "rename", "old.py", "new.py"),
@@ -354,7 +359,7 @@ def test_nonidentical_binary_and_text_copies():
     ],
 )
 def test_evidence_physical_byte_coverage_and_deterministic_codecs(encoding):
-    name = "file.txt" if encoding == "ascii" else "filé.txt"
+    name = "file.txt" if encoding in ("ascii", "latin-1") else "filé.txt"
     first = patch(name, "@@ -1 +1 @@\n-old\fword\n+new\rword\n")
     second = patch(name, "@@ -1 +1 @@\n-x\n+y")
     raw = (first + second).encode(encoding)
@@ -366,6 +371,9 @@ def test_evidence_physical_byte_coverage_and_deterministic_codecs(encoding):
     assert first_record.span.end == second_record.span.start
     assert second_record.span.end == len(raw)
     assert first_record.old.path == second_record.new.path == name
+    assert (
+        first_record.text_decodability == second_record.text_decodability == "decodable"
+    )
     assert first_record.id == 1 and second_record.id == 2
     prefix = raw[: first_record.span.start]
     assert [
@@ -387,7 +395,16 @@ def test_latin1_fixture_bom_fixture_and_unsupported_codecs():
     latin = extract_evidence(
         (DATA / "minimal_latin1.diff").read_bytes(), encoding="latin-1", paths="git"
     ).facts
-    assert latin.sections[0].old.path == latin.sections[0].new.path == "filé.txt"
+    assert latin.sections[0].old.status == latin.sections[0].new.status == "unresolved"
+    assert (
+        latin.sections[0].old.reason
+        == latin.sections[0].new.reason
+        == "undecodable_path"
+    )
+    assert latin.sections[0].old.labels[0].raw == r"a/fil\xe9.txt"
+    assert latin.sections[0].old.labels[0].decoded is None
+    assert latin.sections[0].edits == (block(2, 2, 2, 2),)
+    assert latin.sections[0].text_decodability == "decodable"
     assert latin.settings == EvidenceSettings("iso8859-1", "explicit", "git", "unknown")
     bom = extract_evidence((DATA / "minimal_bom.diff").read_bytes(), paths="git").facts
     assert bom.sections[0].edits == (block(2, 2, 2, 2),)
@@ -398,14 +415,25 @@ def test_latin1_fixture_bom_fixture_and_unsupported_codecs():
 
     with pytest.raises(ValueError, match="UTF-7"):
         evidence(b"", encoding="utf_7")
-    for unsupported in ("shift_jis", "cp1252", "unicode_escape"):
+    for unsupported in (
+        "iso2022_jp",
+        "hz",
+        "cp037",
+        "cp500",
+        "unicode_escape",
+        "raw_unicode_escape",
+        "hex",
+    ):
         with pytest.raises(ValueError, match="Unsupported patch encoding"):
             evidence(patch("x").encode("utf-8"), encoding=unsupported)
-    # Invalid UTF-8 bytes fail decoding cleanly under both auto and explicit utf-8.
+    # Invalid UTF-8 hunk body succeeds under auto as undecodable while failing explicit utf-8.
     bad_utf8 = patch("bad", "@@ -1 +1 @@\n-\xff\n+new\n").encode("latin-1")
-    for enc in ("auto", "utf-8"):
-        with pytest.raises(ValueError, match="Cannot decode patch"):
-            evidence(bad_utf8, encoding=enc, paths="git")
+    auto_bad = evidence(bad_utf8, encoding="auto", paths="git")
+    assert auto_bad.facts.sections[0].coordinate_status == "available"
+    assert auto_bad.facts.sections[0].text_decodability == "undecodable"
+    assert auto_bad.facts.sections[0].edits == (block(1, 1, 1, 1),)
+    with pytest.raises(ValueError, match="Cannot decode patch"):
+        evidence(bad_utf8, encoding="utf-8", paths="git")
     # Replay refuses mismatched auto codec.
     with pytest.raises(ValueError, match="Recorded auto encoding"):
         replay_evidence(
@@ -456,7 +484,7 @@ def test_evidence_readme_producer_collision(paths, names):
     assert result.facts.patch_sha256 == (
         "bf60650d89f140f68537d7dee683ba8cf0b6dceedad9940712a7c19814a440be"
     )
-    assert result.facts.parser_compatibility == 2
+    assert result.facts.parser_compatibility == 3
     assert result.facts.settings.paths == paths
     assert (record.old.path, record.new.path) == names
     assert record.old.present and record.new.present and record.kind == "modify"
@@ -929,3 +957,294 @@ def test_evidence_rejects_nonempty_without_sections():
     ):
         with pytest.raises(ValueError):
             evidence(raw)
+
+
+def test_mixed_encoding_fixture_byte_first_extraction():
+    fixture_dir = DATA / "mixed_encoding"
+    raw = (fixture_dir / "mixed.patch").read_bytes()
+    assert len(raw) == 542
+    result = extract_evidence(raw, paths="literal", git_object_format="sha1")
+    facts = result.facts
+    assert facts.parser_compatibility == 3
+    assert facts.settings == EvidenceSettings("utf-8", "auto", "literal", "sha1")
+    assert facts.complete is True
+    assert facts.omissions == 0
+    assert facts.unresolved_sides == 0
+    assert not facts.gaps
+
+    sections = facts.sections
+    assert [s.id for s in sections] == [1, 2, 3]
+    assert [s.kind for s in sections] == ["modify", "modify", "modify"]
+    assert [(s.old.path, s.new.path) for s in sections] == [
+        ("old/a.txt", "new/a.txt"),
+        ("old/b.txt", "new/b.txt"),
+        ("old/c.txt", "new/c.txt"),
+    ]
+    assert [s.text_decodability for s in sections] == [
+        "decodable",
+        "undecodable",
+        "undecodable",
+    ]
+    assert all(
+        s.coordinate_status == "available" and s.edits == (block(1, 1, 1, 1),)
+        for s in sections
+    )
+    assert sections[0].span.start == 0
+    assert sections[0].span.end == sections[1].span.start
+    assert sections[1].span.end == sections[2].span.start
+    assert sections[2].span.end == len(raw)
+    for sec in sections:
+        assert sec.sha256 == hashlib.sha256(result.section_bytes(sec)).hexdigest()
+
+    expected_new_bytes = [
+        (fixture_dir / "new" / name).read_bytes()
+        for name in ("a.txt", "b.txt", "c.txt")
+    ]
+    for idx, expected_new in enumerate(expected_new_bytes):
+        events = result.hunks[idx][0].events
+        assert [result.source_bytes(ev) for ev in events] == [b"old\n", expected_new]
+
+    assert replay_evidence(raw, facts.settings).facts == facts
+
+
+def test_non_utf8_hunk_bodies_trailers_and_misleading_payloads():
+    before = patch("before.txt").encode("utf-8")
+    middle = (
+        b"diff --git a/mid.txt b/mid.txt\n"
+        b"--- a/mid.txt\n+++ b/mid.txt\n"
+        b"@@ -1,4 +1,5 @@ def \x93func_\x80():\n"
+        b" ctx_\x93\x94\n"
+        b"-\x93old\x80\n"
+        b"+\x95\\shift_jis_trail\n"
+        b"+diff --git a/fake b/fake\n"
+        b" @@ -1 +1 @@\n"
+        b"-old2\n"
+        b"+--- a/fake\n"
+    )
+    after = patch("after.txt").encode("utf-8")
+    raw = before + middle + after
+    result = extract_evidence(raw, paths="git")
+    s1, s2, s3 = result.facts.sections
+    assert [s.id for s in (s1, s2, s3)] == [1, 2, 3]
+    assert [s.text_decodability for s in (s1, s2, s3)] == [
+        "decodable",
+        "undecodable",
+        "decodable",
+    ]
+    assert result.section_bytes(s1) == before
+    assert result.section_bytes(s2) == middle
+    assert result.section_bytes(s3) == after
+    assert s2.edits == (block(2, 2, 2, 3), block(4, 4, 5, 5))
+    assert [result.source_bytes(ev) for ev in result.hunks[1][0].events] == [
+        b"ctx_\x93\x94\n",
+        b"\x93old\x80\n",
+        b"\x95\\shift_jis_trail\n",
+        b"diff --git a/fake b/fake\n",
+        b"@@ -1 +1 @@\n",
+        b"old2\n",
+        b"--- a/fake\n",
+    ]
+
+    # Pure UTF-8 hunk body with non-UTF-8 @@ function-context trailer stays decodable.
+    trailer_only = (
+        b"diff --git a/ctx.py b/ctx.py\n"
+        b"--- a/ctx.py\n+++ b/ctx.py\n"
+        b"@@ -1 +1 @@ fn_\x93\x80\n"
+        b"-old\n+new\n"
+    )
+    res_trailer = extract_evidence(trailer_only, paths="git")
+    assert res_trailer.facts.sections[0].text_decodability == "decodable"
+
+    # Truncated trailing UTF-8 multibyte sequence at line end is undecodable.
+    truncated_utf8 = (
+        b"diff --git a/t.txt b/t.txt\n"
+        b"--- a/t.txt\n+++ b/t.txt\n"
+        b"@@ -1 +1 @@\n-old\n+abc\xc3\n"
+    )
+    assert (
+        extract_evidence(truncated_utf8, paths="git")
+        .facts.sections[0]
+        .text_decodability
+        == "undecodable"
+    )
+
+    # Non-UTF-8 bytes in git show preamble and marker timestamps are tolerated under auto.
+    preamble_raw = (
+        b"commit abcdef\nAuthor: Ren\xe9 <r@example.org>\n\n    caf\xe9\n\n"
+        b"--- a/plain.txt\t2026-\x93\n+++ b/plain.txt\t2026-\x94\n"
+        b"@@ -1 +1 @@\n-old\n+new\n"
+    )
+    res_pre = extract_evidence(preamble_raw, paths="literal")
+    assert res_pre.facts.gaps[0].kind == "preamble"
+    assert res_pre.facts.sections[0].text_decodability == "decodable"
+    with pytest.raises(ValueError, match="Cannot decode patch"):
+        extract_evidence(preamble_raw, encoding="utf-8", paths="literal")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n\x93bad\n+new\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n\n+new\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n+extra\n",
+        b'diff --git "a/bad\\999" "b/bad\\999"\n--- "a/bad\\999"\n+++ "b/bad\\999"\n@@ -1 +1 @@\n-a\n+b\n',
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@junk\n-a\n+b\n",
+        b"diff --git a/x b/x\nindex \xff\xff..1234567 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+    ],
+)
+def test_byte_first_structural_fail_closed_controls(bad):
+    with pytest.raises(ValueError):
+        extract_evidence(bad, paths="git")
+
+
+def test_curated_codec_registry_and_resolve_content_codec():
+    import codecs
+
+    assert len(ASCII_SUPERSET_CODECS) == 35
+    assert len(TRANSPORT_CODECS) == 4
+    assert len(SUPPORTED_CODECS) == 39
+    assert set(SUPPORTED_CODECS) == set(ASCII_SUPERSET_CODECS) | set(TRANSPORT_CODECS)
+    for name in SUPPORTED_CODECS:
+        assert codecs.lookup(name).name == name
+
+    assert resolve_content_codec("utf8") == "utf-8"
+    assert resolve_content_codec("utf-8-sig") == "utf-8"
+    assert resolve_content_codec("latin-1") == "iso8859-1"
+    assert resolve_content_codec("windows-1252") == "cp1252"
+    assert resolve_content_codec("shift-jis") == "shift_jis"
+    assert resolve_content_codec("koi8_r") == "koi8-r"
+
+    with pytest.raises(ValueError, match="UTF-7"):
+        resolve_content_codec("utf-7")
+    for bad in ("", "   ", "utf-8\x00", "no_such_codec_xyz"):
+        with pytest.raises(ValueError, match="Unknown content encoding"):
+            resolve_content_codec(bad)
+    for rejected in (
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-le",
+        "utf-32-be",
+        "iso2022_jp",
+        "hz",
+        "cp037",
+        "cp500",
+        "unicode_escape",
+        "raw_unicode_escape",
+        "hex",
+    ):
+        with pytest.raises(ValueError, match="Unsupported content encoding"):
+            resolve_content_codec(rejected)
+    with pytest.raises(ValueError, match="Cannot decode patch"):
+        extract_evidence(b"", encoding="   ")
+    with pytest.raises(ValueError, match="Cannot decode patch"):
+        extract_evidence(b"", encoding="utf-8\x00")
+
+
+@pytest.mark.parametrize(
+    "codec,sample",
+    [
+        ("cp1252", "“price €”"),
+        ("shift_jis", "日本語表能"),
+        ("cp932", "日本語表能"),
+        ("euc_jp", "日本語"),
+        ("euc_kr", "한국어"),
+        ("gbk", "中文测试"),
+        ("gb18030", "中文测试"),
+        ("big5", "繁體中文"),
+        ("koi8-r", "Привет"),
+        ("iso8859-15", "café €"),
+        ("utf-8", "café 日本語"),
+        ("utf-8-sig", "café"),
+        ("utf-16-le", "café"),
+        ("utf-16-be", "café"),
+        ("utf-32-le", "café"),
+        ("utf-32-be", "café"),
+    ],
+)
+def test_curated_codecs_explicit_extraction_and_source_boundaries(codec, sample):
+    text = (
+        "diff --git a/doc.txt b/doc.txt\n"
+        "--- a/doc.txt\n+++ b/doc.txt\n"
+        f"@@ -1,2 +1,3 @@\n keep\r\n-old\r\n\\ No newline at end of file\n+{sample}\n+tail"
+    )
+    raw = text.encode(codec)
+    result = extract_evidence(raw, encoding=codec, paths="git")
+    (sec,) = result.facts.sections
+    canonical_codec = result.facts.settings.encoding
+    assert sec.text_decodability == "decodable"
+    assert sec.edits == (block(2, 2, 2, 3),)
+    ctx_ev, remove_ev, add_ev, tail_ev = result.hunks[0][0].events
+    width = SUPPORTED_CODECS[canonical_codec][0]
+    for ev, expected_text in [
+        (ctx_ev, "keep"),
+        (remove_ev, "old\r"),
+        (add_ev, sample),
+        (tail_ev, "tail"),
+    ]:
+        span = event_content_span(ev, width)
+        assert raw[span.start : span.end].decode(canonical_codec) == expected_text
+    if canonical_codec in ASCII_SUPERSET_CODECS:
+        assert result.source_bytes(ctx_ev) == b"keep\r\n"
+        assert result.source_bytes(remove_ev) == b"old\r"
+        assert result.source_bytes(add_ev) == (sample + "\n").encode(canonical_codec)
+        assert result.source_bytes(tail_ev) is None
+        assert tail_ev.source_reason == "missing_body_lf"
+    else:
+        for ev in (ctx_ev, remove_ev, add_ev, tail_ev):
+            assert result.source_bytes(ev) is None
+        assert remove_ev.source_reason == "unproven_source_encoding"
+        assert add_ev.source_reason == "unproven_source_encoding"
+    assert replay_evidence(raw, result.facts.settings).facts == result.facts
+
+
+def test_raw_path_octets_no_latin1_double_encoding():
+    utf8_path_patch = (
+        "diff --git a/café.txt b/café.txt\n"
+        "--- a/café.txt\n+++ b/café.txt\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+    ).encode()
+    for enc in ("auto", "latin-1", "cp1252"):
+        res = extract_evidence(utf8_path_patch, encoding=enc, paths="git")
+        (sec,) = res.facts.sections
+        assert sec.old.status == sec.new.status == "resolved"
+        assert sec.old.path == sec.new.path == "café.txt"
+        assert sec.old.labels[0].raw == "a/café.txt"
+
+    raw_non_utf8_path = (
+        b"diff --git a/fil\xe9.txt b/fil\xe9.txt\n"
+        b"--- a/fil\xe9.txt\n+++ b/fil\xe9.txt\n"
+        b"@@ -1 +1 @@\n-old\n+new\n"
+    )
+    for enc in ("auto", "latin-1"):
+        res = extract_evidence(raw_non_utf8_path, encoding=enc, paths="git")
+        (sec,) = res.facts.sections
+        assert sec.old.status == sec.new.status == "unresolved"
+        assert sec.old.reason == sec.new.reason == "undecodable_path"
+        assert sec.old.labels[0].raw == r"a/fil\xe9.txt"
+        assert sec.old.labels[0].decoded is None
+        assert sec.edits == (block(1, 1, 1, 1),)
+
+
+def test_text_decodability_not_applicable_sections():
+    empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    raw = (
+        b"diff --git a/mode b/mode\nold mode 100644\nnew mode 100755\n"
+        + f"diff --git a/empty b/empty\nnew file mode 100644\nindex {'0' * 40}..{empty_blob}\n".encode()
+        + f"diff --git a/gone b/gone\ndeleted file mode 100644\nindex {empty_blob}..{'0' * 40}\n".encode()
+        + b"diff --git a/r1 b/r2\nsimilarity index 100%\nrename from r1\nrename to r2\n"
+        + b"diff --git a/c1 b/c2\nsimilarity index 100%\ncopy from c1\ncopy to c2\n"
+        + b"diff --git a/u b/u\nnew file mode 100644\nindex 0000000..aaaaaaa\n"
+        + b"diff --git a/pic b/pic\nBinary files a/pic and b/pic differ\n"
+        + b"diff --git a/bl b/bl\nnew file mode 100644\nGIT binary patch\nliteral 1\nA00000\n\n"
+        + b"diff --git a/sub b/sub\nindex 111..222 160000\n--- a/sub\n+++ b/sub\n"
+        + b"@@ -1 +1 @@\n-Subproject commit 111\n+Subproject commit 222\n"
+    )
+    for enc in ("auto", "utf-8"):
+        facts = extract_evidence(
+            raw, encoding=enc, paths="git", git_object_format="sha1"
+        ).facts
+        assert len(facts.sections) == 9
+        assert all(s.text_decodability == "not_applicable" for s in facts.sections)

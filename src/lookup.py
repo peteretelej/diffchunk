@@ -468,6 +468,7 @@ def _section_metadata(section: SectionEvidence) -> dict[str, Any]:
         else None,
         "coordinate_status": section.coordinate_status,
         "reason": section.reason,
+        "text_decodability": section.text_decodability,
     }
 
 
