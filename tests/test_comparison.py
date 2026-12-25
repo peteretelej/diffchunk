@@ -486,6 +486,43 @@ def test_evidence_counted_records_and_literal_terminal_cr():
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        "@@ -1,2 +1 @@\n-old\n\\ No newline at end of file\n-more\n+new\n",
+        "@@ -1,2 +1,2 @@\n same\n\\ No newline at end of file\n-old\n+new\n",
+        "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n@@ -2 +2 @@\n-more\n+then\n",
+        "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n@@ -2 +2 @@\n-more\n+then\n",
+        "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n@@ -2,0 +2 @@\n+then\n",
+    ],
+)
+def test_evidence_rejects_lines_beyond_no_newline_marker(body):
+    raw = patch("f", body).encode()
+    assert extract_comparison(raw).sections[0].coordinate_status == "available"
+    with pytest.raises(ValueError, match="no-newline marker"):
+        evidence(raw, paths="git")
+
+
+@pytest.mark.parametrize(
+    "body, final_source_line",
+    [
+        ("-old\n\\ No newline at end of file\n+new\n@@ -1,0 +2 @@\n+then\n", b"old"),
+        ("+new\n\\ No newline at end of file\n-old\n@@ -2 +1,0 @@\n-then\n", b"new"),
+    ],
+)
+def test_evidence_allows_other_side_to_continue_after_no_newline_marker(
+    body, final_source_line
+):
+    raw = patch("f", "@@ -1 +1 @@\n" + body).encode()
+    result = evidence(raw, paths="git")
+    ((first, second),) = result.hunks
+    final_line = first.events[0]
+    assert final_line.no_newline_old == (final_line.operation == "remove")
+    assert final_line.no_newline_new == (final_line.operation == "add")
+    assert result.source_bytes(final_line) == final_source_line
+    assert result.source_bytes(second.events[0]) == b"then\n"
+
+
+@pytest.mark.parametrize(
     "encoding",
     [
         "utf-8",
@@ -571,6 +608,17 @@ def test_evidence_exclusions_and_bad_neighbors():
     assert sections[2].edits == (block(1, 1, 1, 1),)
     assert result.source_bytes(result.hunks[2][0].events[0]) == b"old\n"
     assert sections[3].reason == "unsupported_gitlink"
+    gitlink_events = result.hunks[3][0].events
+    assert [result.source_bytes(event) for event in gitlink_events] == [None, None]
+    assert [event.source_reason for event in gitlink_events] == [
+        "unsupported_gitlink"
+    ] * 2
+    assert [
+        raw[event.payload.start : event.payload.end] for event in gitlink_events
+    ] == [
+        b"Subproject commit 111\n",
+        b"Subproject commit 222\n",
+    ]
     with pytest.raises(ValueError):
         extract_comparison(raw, encoding="utf-8")
 
@@ -691,14 +739,25 @@ def test_evidence_extended_labels_and_independent_settings(kind):
         "old name",
         "new name",
     )
-    peculiar = evidence(raw.replace(b"a/old", b"custom/old"), paths="unknown")
-    assert peculiar.facts.sections[0].old.path == "old name"
-    conflicting = evidence(raw.replace(b"a/old", b"a/wrong"), paths="git")
-    assert conflicting.facts.sections[0].old.reason == "conflicting_paths"
-    assert conflicting.facts.sections[0].new.path == "new name"
+    for prefixed in (b"custom/old", b"custom:old"):
+        custom = evidence(raw.replace(b"a/old", prefixed), paths="unknown")
+        assert custom.facts.sections[0].old.path == "old name"
+    for paths in ("git", "unknown"):
+        conflicting = evidence(raw.replace(b"a/old", b"a/wrong"), paths=paths)
+        assert conflicting.facts.sections[0].old.reason == "conflicting_paths"
+        assert conflicting.facts.sections[0].new.path == "new name"
     literal = evidence(raw, paths="literal")
     assert literal.facts.sections[0].old.reason == "conflicting_paths"
     assert literal.facts.sections[0].new.reason == "conflicting_paths"
+
+
+def test_evidence_unknown_path_names_require_a_compatible_pair():
+    raw = (
+        b"diff --git a/moved b/prefix file suffix\n"
+        b"rename from prefix file\nrename to prefix file suffix\n"
+    )
+    (section,) = evidence(raw, paths="unknown").facts.sections
+    assert section.old.reason == section.new.reason == "conflicting_paths"
 
 
 def test_evidence_plain_markers_and_literal_dev_null():
@@ -754,6 +813,43 @@ def test_evidence_binary_absence_and_literal_name():
         for record in (added, changed)
     )
     assert result.facts.extraction_complete and result.facts.omissions == 0
+
+
+GIT_BINARY_PATCH = (
+    b"diff --git a/old.bin b/new.bin\n"
+    b"index f82ef2be0a9ab0bae54e0aa0268635d2ecf91335..3bd6b44a5799df015a5d2d566da695efe1633943 100644\n"
+    b"GIT binary patch\n"
+    b"literal 81\n"
+    b"zcmWIW_w)7f_VV;_cXM@dc5-yEx3jgewz9M^H#0RcHZnBO*VEO}*3#5aS5s9{R#H@u\n"
+    b"kmy?x|mXeeZ7ZVi`77`TT=i}w!=HldFXJchyW@2Oj0JKjGsQ>@~\n\n"
+    b"literal 80\n"
+    b"zcmZQzWMXDvWn<^y<l^Sx<>MC+6cQE@6%&_`l#-T_m6KOcR8m$^Ra4i{)Y8_`)zddH\n"
+    b"jG%_|ZH8Z!cw6eCbwX=6{baHlab#wRd^z!!c_45Y+O{WZ5\n\n"
+)
+
+
+def test_evidence_bounds_binary_patch_between_text_neighbors():
+    before, after = patch("before").encode(), patch("after").encode()
+    result = evidence(before + GIT_BINARY_PATCH + after, paths="git")
+    assert [result.section_bytes(section) for section in result.facts.sections] == [
+        before,
+        GIT_BINARY_PATCH,
+        after,
+    ]
+    binary = result.facts.sections[1]
+    assert binary.binary and binary.reason == "binary"
+    assert result.facts.complete
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [b"trailer\n\n", b"F00000\n\n", b"A0000:\n\n", b"", b"\nliteral 1\nA00000\n\n"],
+)
+def test_evidence_rejects_malformed_binary_record_or_framing(ending):
+    raw = GIT_BINARY_PATCH[:-1] + ending
+    assert extract_comparison(raw).sections[0].binary
+    with pytest.raises(ValueError, match="Git binary patch"):
+        evidence(raw, paths="git")
 
 
 @pytest.mark.parametrize(

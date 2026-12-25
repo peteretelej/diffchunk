@@ -452,6 +452,11 @@ def _label_pairs(raw: str, separator: str, marker: bool = False) -> list[_LabelP
     return pairs
 
 
+def _compatible_unknown_prefix(label: bytes | None, path: bytes | None) -> bool:
+    # Git can prepend an arbitrary string to a complete path.
+    return label is not None and path is not None and label.endswith(path)
+
+
 def _resolved_side(
     groups: list[list[_Label]],
     extended: _Label | None,
@@ -474,16 +479,21 @@ def _resolved_side(
     if conflict or not choices:
         reason = "conflicting_paths"
     elif paths == "unknown":
-        if len(choices) == 1 and any(
+        extended_path = extended.octets if extended is not None else None
+        if extended_path is not None and not any(
+            _compatible_unknown_prefix(choice, extended_path) for choice in choices
+        ):
+            reason = "conflicting_paths"
+        elif len(choices) == 1 and any(
             label.octets in choices and label.spelling.decoded is None
             for group in groups
             for label in group
         ):
             reason = "undecodable_path"
-        elif extended is None:
+        elif extended_path is None:
             reason = "ambiguous_paths" if len(choices) > 1 else "unknown_path_semantics"
         else:
-            path = extended.octets
+            path = extended_path
     else:
         if paths == "git":
             valid_choices: set[bytes | None] = {
@@ -567,15 +577,25 @@ def _evidence_paths(
             paired_conflict = any(
                 present_pair(labels)[0] in binary_old for labels in pair
             ) and any(present_pair(labels)[1] in binary_new for labels in pair)
-    if paths != "unknown" and extended is not None:
+    if extended is not None:
         expected = (extended[0].octets, extended[1].octets)
-        matching = [labels for labels in pair if interpreted(labels) == expected]
-        if matching:
-            pair = matching
-        else:
+
+        def matches_extended(labels: _LabelPair) -> tuple[bool, bool]:
+            old, new = interpreted(labels)
+            if paths == "unknown":
+                return (
+                    _compatible_unknown_prefix(old, expected[0]),
+                    _compatible_unknown_prefix(new, expected[1]),
+                )
+            return old == expected[0], new == expected[1]
+
+        matching = [labels for labels in pair if all(matches_extended(labels))]
+        if not matching:
             paired_conflict |= any(
-                interpreted(labels)[0] == expected[0] for labels in pair
-            ) and any(interpreted(labels)[1] == expected[1] for labels in pair)
+                matches_extended(labels)[0] for labels in pair
+            ) and any(matches_extended(labels)[1] for labels in pair)
+        elif paths != "unknown":
+            pair = matching
     if paths == "git":
         matching = [
             labels
@@ -666,7 +686,12 @@ _OPERATIONS: dict[str, Operation] = {" ": "context", "-": "remove", "+": "add"}
 
 
 def _hunk_evidence(
-    patch: _EvidenceInput, hunks: list[_CountedHunk], start: int, end: int
+    patch: _EvidenceInput,
+    hunks: list[_CountedHunk],
+    start: int,
+    end: int,
+    *,
+    gitlink: bool,
 ) -> tuple[tuple[HunkEvidence, ...], bool]:
     body_lines = {index for hunk in hunks for _, index, _ in hunk.events}
     undecodable = any(not patch.lines[index].valid for index in body_lines)
@@ -681,13 +706,33 @@ def _hunk_evidence(
         framing_reason = "uncertain_patch_framing"
 
     result = []
+    old_eof = new_eof = None
     for hunk in hunks:
+        old_start, new_start = hunk.starts
+        old_count, new_count = hunk.counts
+        if (old_eof is not None and old_start != old_eof) or (
+            new_eof is not None and new_start != new_eof
+        ):
+            raise ValueError("Hunk coordinates extend beyond a no-newline marker")
         events = []
         for operation, index, annotation in hunk.events:
+            consumes_old, consumes_new = operation != "add", operation != "remove"
+            if (consumes_old and old_eof is not None) or (
+                consumes_new and new_eof is not None
+            ):
+                raise ValueError("Hunk body extends beyond a no-newline marker")
+            no_newline_old = annotation is not None and consumes_old
+            no_newline_new = annotation is not None and consumes_new
+            if no_newline_old:
+                old_eof = old_start + old_count
+            if no_newline_new:
+                new_eof = new_start + new_count
             line = patch.lines[index]
             payload = ByteRange(line.first_character_end, line.span.end)
             source_reason = framing_reason
-            if not line.valid:
+            if gitlink:
+                source_reason = "unsupported_gitlink"
+            elif not line.valid:
                 source_reason = "undecodable_hunk_payload"
             elif line.terminator == "none":
                 source_reason = "missing_body_lf"
@@ -703,18 +748,18 @@ def _hunk_evidence(
                     payload,
                     line.terminator,
                     patch.lines[annotation].span if annotation is not None else None,
-                    annotation is not None and operation != "add",
-                    annotation is not None and operation != "remove",
+                    no_newline_old,
+                    no_newline_new,
                     source,
                     source_reason,
                 )
             )
         result.append(
             HunkEvidence(
-                hunk.starts[0],
-                hunk.counts[0],
-                hunk.starts[1],
-                hunk.counts[1],
+                old_start,
+                old_count,
+                new_start,
+                new_count,
                 tuple(events),
             )
         )
@@ -999,7 +1044,7 @@ def _section(
         elif line == "GIT binary patch":
             binary = True
             i += 1
-            i = _binary_body(lines, i)
+            i = _binary_body(lines, i, strict=patch is not None)
             break
         else:
             raise ValueError("Unrecognized Git section metadata")
@@ -1173,7 +1218,9 @@ def _section(
             kind, reason = "unsupported", "unconfirmed_empty_file"
     if patch is not None:
         assert old is not None and new is not None and hunks is not None
-        events, undecodable = _hunk_evidence(patch, hunks, start, i)
+        events, undecodable = _hunk_evidence(
+            patch, hunks, start, i, gitlink=reason == "unsupported_gitlink"
+        )
         coordinate_status: Literal["available", "unavailable"] = (
             "available" if reason is None else "unavailable"
         )
@@ -1220,20 +1267,44 @@ def _present_pair(
     return None if added else pair[0], None if deleted else pair[1]
 
 
-def _binary_body(lines: list[str], i: int) -> int:
+_GIT_BASE85_RECORD = re.compile(r"[A-Za-z][0-9A-Za-z!#$%&()*+;<=>?@^_`{|}~-]{5,65}")
+
+
+def _valid_binary_record(record: str) -> bool:
+    if not _GIT_BASE85_RECORD.fullmatch(record):
+        return False
+    indicator = record[0]
+    size = (
+        ord(indicator) - ord("A") + 1
+        if indicator <= "Z"
+        else ord(indicator) - ord("a") + 27
+    )
+    return len(record) - 1 == 5 * ((size + 3) // 4)
+
+
+def _binary_body(lines: list[str], i: int, *, strict: bool) -> int:
     blocks = 0
     while i < len(lines) and re.fullmatch(r"(?:literal|delta) [0-9]+", lines[i]):
         blocks += 1
+        if strict and blocks > 2:
+            raise ValueError("Too many blocks in Git binary patch")
         i += 1
         start = i
         while i < len(lines) and lines[i] and not lines[i].startswith("diff "):
-            if not re.fullmatch(r"[A-Za-z][!-~]+", lines[i]):
+            valid = (
+                _valid_binary_record(lines[i])
+                if strict
+                else re.fullmatch(r"[A-Za-z][!-~]+", lines[i]) is not None
+            )
+            if not valid:
                 raise ValueError("Malformed Git binary patch body")
             i += 1
         if i == start:
             raise ValueError("Empty Git binary patch body")
         if i < len(lines) and lines[i] == "":
             i += 1
+        elif strict:
+            raise ValueError("Missing blank terminator in Git binary patch")
     if not blocks:
         raise ValueError("Missing Git binary patch body")
     return i
