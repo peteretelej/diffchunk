@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .agreement import check_section_agreement, read_supplied_side
 from .comparison import (
     ComparisonEvidence,
     ComparisonFacts,
@@ -187,8 +188,16 @@ def normalize_selection(
     section_ids: list[int],
     *,
     bytes_projection: bool = False,
+    agreement_projection: bool = False,
 ) -> Selection:
-    if bytes_projection:
+    if bytes_projection and agreement_projection:
+        raise ValueError("Cannot select both --bytes and --check-sources")
+    if agreement_projection:
+        if inventory or paths or not section_ids:
+            raise ValueError(
+                "--check-sources requires exactly one distinct --section-id and cannot be combined with --inventory or --path"
+            )
+    elif bytes_projection:
         if inventory or paths or not section_ids:
             raise ValueError(
                 "--bytes requires one or more --section-id values and cannot be combined with --inventory or --path"
@@ -199,9 +208,10 @@ def normalize_selection(
         raise ValueError("Paths must be non-empty literal names")
     if any(type(value) is not int or value < 1 for value in section_ids):
         raise ValueError("Section IDs must be positive integers")
-    return Selection(
-        inventory, tuple(dict.fromkeys(paths)), tuple(dict.fromkeys(section_ids))
-    )
+    unique_ids = tuple(dict.fromkeys(section_ids))
+    if agreement_projection and len(unique_ids) != 1:
+        raise ValueError("--check-sources requires exactly one distinct --section-id")
+    return Selection(inventory, tuple(dict.fromkeys(paths)), unique_ids)
 
 
 def _encode_cursor(
@@ -996,3 +1006,91 @@ def lookup_evidence_bytes(
     raise ValueError(
         "Byte budget cannot fit the next lookup page; increase --max-bytes"
     )
+
+
+def lookup_evidence_agreement(
+    verified: VerifiedEvidence,
+    selection: Selection,
+    *,
+    old_file: str | None,
+    old_absent: bool,
+    new_file: str | None,
+    new_absent: bool,
+    max_bytes: int,
+    continuation: str | None,
+    encode_response: Callable[[dict[str, Any]], bytes],
+    expected_id: str | None = None,
+) -> bytes:
+    """Check one verified section against caller-supplied complete sides."""
+    if continuation is not None:
+        raise ValueError("--check-sources does not accept --continuation")
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+    if selection.inventory or selection.paths or len(selection.section_ids) != 1:
+        raise ValueError(
+            "--check-sources requires exactly one distinct --section-id and cannot be combined with --inventory or --path"
+        )
+    if (old_file is not None and old_absent) or (new_file is not None and new_absent):
+        raise ValueError("Cannot combine a source file with absence on the same side")
+
+    comparison = verified.comparison
+    facts = comparison.facts
+    snapshot_id = comparison.snapshot_id
+    if expected_id is None or expected_id != snapshot_id:
+        raise ValueError("Expected snapshot ID does not match comparison")
+    if (
+        not verified.patch_verified
+        or verified.patch_bytes is None
+        or verified.evidence is None
+    ):
+        raise ValueError(
+            "Verified original patch bytes are required for source agreement"
+        )
+    patch_bytes = verified.patch_bytes
+    if (
+        verified.evidence.data is not patch_bytes
+        and verified.evidence.data != patch_bytes
+    ):
+        raise ValueError("Verified patch buffer does not match extracted evidence")
+    if verified.evidence.facts != facts or len(patch_bytes) != facts.patch_length:
+        raise ValueError("Replayed patch facts do not match comparison")
+
+    section_id = selection.section_ids[0]
+    if not 1 <= section_id <= len(facts.sections):
+        raise ValueError(f"Unknown section ID: {section_id}")
+    section = facts.sections[section_id - 1]
+
+    old_side = read_supplied_side(old_file, old_absent)
+    new_side = read_supplied_side(new_file, new_absent)
+    agreement = check_section_agreement(
+        verified.evidence, section_id, old_side, new_side
+    )
+
+    output = encode_response(
+        {
+            "evidence_version": EVIDENCE_VERSION,
+            "snapshot_id": snapshot_id,
+            "patch_sha256": facts.patch_sha256,
+            "patch_length": facts.patch_length,
+            "patch_verified": verified.patch_verified,
+            "parser_compatibility": facts.parser_compatibility,
+            "provenance": asdict(comparison.provenance),
+            "settings": asdict(facts.settings),
+            "projection": "agreement",
+            "section": _evidence_section_metadata(section),
+            "sides": {
+                "old": asdict(agreement.old_side),
+                "new": asdict(agreement.new_side),
+            },
+            "transformation": asdict(agreement.transformation),
+            "git_blobs": {
+                "old": asdict(agreement.old_blob),
+                "new": asdict(agreement.new_blob),
+            },
+        }
+    )
+    if len(output) > max_bytes:
+        raise ValueError(
+            "Byte budget cannot fit the source agreement response; increase --max-bytes"
+        )
+    return output

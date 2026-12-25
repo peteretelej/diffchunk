@@ -24,6 +24,7 @@ from .lookup import (
     VerifiedEvidence,
     lookup,
     lookup_evidence,
+    lookup_evidence_agreement,
     lookup_evidence_bytes,
     normalize_selection,
     parse_provenance,
@@ -36,7 +37,7 @@ from .tools import DiffChunkTools, resolve_load_options
 RESPONSE_VERSION = 1
 _EVIDENCE_PATH_SEMANTICS = ("git", "literal", "unknown")
 _EVIDENCE_GIT_OBJECT_FORMATS = ("sha1", "sha256", "unknown")
-_EVIDENCE_PROJECTIONS = ("inventory", "detail", "bytes")
+_EVIDENCE_PROJECTIONS = ("inventory", "detail", "bytes", "agreement")
 _OPERATIONS = {
     "info": "Report installed capabilities",
     "summary": "Summarize a patch with the selected load options",
@@ -185,6 +186,25 @@ def _parser() -> argparse.ArgumentParser:
         help="Deliver bounded original patch bytes for selected section IDs",
     )
     lookup_command.add_argument(
+        "--check-sources",
+        action="store_true",
+        help="Check one section against caller-supplied complete source sides",
+    )
+    old_source = lookup_command.add_mutually_exclusive_group()
+    old_source.add_argument("--old-file", help="Caller-supplied complete old source")
+    old_source.add_argument(
+        "--old-absent",
+        action="store_true",
+        help="Assert the old source side is absent",
+    )
+    new_source = lookup_command.add_mutually_exclusive_group()
+    new_source.add_argument("--new-file", help="Caller-supplied complete new source")
+    new_source.add_argument(
+        "--new-absent",
+        action="store_true",
+        help="Assert the new source side is absent",
+    )
+    lookup_command.add_argument(
         "--path", action="append", default=[], help="Exact old or new path (repeatable)"
     )
     lookup_command.add_argument(
@@ -321,6 +341,21 @@ def _reject_verification(args: argparse.Namespace) -> None:
 
 
 def _lookup_response(args: argparse.Namespace) -> bytes:
+    has_source_flags = (
+        args.old_file is not None
+        or args.old_absent
+        or args.new_file is not None
+        or args.new_absent
+    )
+    if has_source_flags and not args.check_sources:
+        raise ValueError(
+            "--old-file, --old-absent, --new-file, and --new-absent require --check-sources"
+        )
+    if args.check_sources and args.bytes:
+        raise ValueError("--check-sources cannot be combined with --bytes")
+    if args.check_sources and args.continuation is not None:
+        raise ValueError("--check-sources does not accept --continuation")
+
     if args.file is None:
         if args.evidence:
             raise ValueError(
@@ -328,6 +363,38 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
             )
         if args.git_object_format is not None and args.paths is None:
             raise ValueError("--git-object-format requires --paths")
+        if args.check_sources:
+            if args.paths is None:
+                raise ValueError(
+                    "--check-sources with --patch requires --paths git|literal|unknown"
+                )
+            if args.verify_patch is not None:
+                raise ValueError(
+                    "--verify-patch requires --file; direct --patch input is already the original"
+                )
+            if args.expect_id is None or not args.expect_id.strip():
+                raise ValueError("--check-sources requires --expect-id")
+            selection = normalize_selection(
+                args.inventory,
+                args.path,
+                args.section_id,
+                agreement_projection=True,
+            )
+            verified = _prepare_evidence(args, expected_id=args.expect_id)
+            return lookup_evidence_agreement(
+                verified,
+                selection,
+                old_file=args.old_file,
+                old_absent=args.old_absent,
+                new_file=args.new_file,
+                new_absent=args.new_absent,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
         if args.bytes:
             if args.paths is None:
                 raise ValueError(
@@ -396,6 +463,39 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
             )
         ):
             raise ValueError("Preparation options require --patch")
+        if args.check_sources:
+            if not args.evidence:
+                raise ValueError("--check-sources with --file requires --evidence")
+            if args.expect_id is None or not args.expect_id.strip():
+                raise ValueError("--check-sources requires --expect-id")
+            if args.verify_patch is None:
+                raise ValueError("--check-sources with --file requires --verify-patch")
+            selection = normalize_selection(
+                args.inventory,
+                args.path,
+                args.section_id,
+                agreement_projection=True,
+            )
+            verified = read_saved_evidence(
+                args.file,
+                args.expect_id,
+                args.verify_patch,
+                require_body=True,
+            )
+            return lookup_evidence_agreement(
+                verified,
+                selection,
+                old_file=args.old_file,
+                old_absent=args.old_absent,
+                new_file=args.new_file,
+                new_absent=args.new_absent,
+                max_bytes=args.max_bytes,
+                continuation=args.continuation,
+                encode_response=lambda result: _encode_response(
+                    args.operation, result, args.text
+                ),
+                expected_id=args.expect_id,
+            )
         if args.bytes:
             if not args.evidence:
                 raise ValueError("--bytes with --file requires --evidence")
