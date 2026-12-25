@@ -1,36 +1,37 @@
-"""Publish and read versioned, metadata-only comparisons."""
+"""Publish and read metadata-only format 2 comparisons."""
 
-import codecs
 import hashlib
+import itertools
 import os
 import re
 import tempfile
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 
 from .comparison import (
-    EVIDENCE_PARSER_COMPATIBILITY,
     PARSER_COMPATIBILITY,
+    SUPPORTED_CODECS,
     ByteRange,
-    ComparisonFacts,
     EditBlock,
     EvidenceFacts,
     EvidenceSettings,
-    ExtractionSettings,
+    GapKind,
     GitLabel,
+    GitObjectFormat,
     LineRange,
     PatchGap,
     PathEvidence,
     PathLabel,
+    PathSemantics,
     SectionEvidence,
-    SectionFacts,
+    SectionKind,
+    classify_git_label,
+    is_known_empty_file,
     replay_evidence,
-    validate_evidence_facts,
 )
 from .lookup import (
-    Comparison,
     EvidenceComparison,
     Provenance,
     VerifiedEvidence,
@@ -41,29 +42,45 @@ from .lookup import (
 )
 
 FORMAT = "diffchunk-comparison"
-FORMAT_VERSION = 1
-EVIDENCE_FORMAT_VERSION = 2
+FORMAT_VERSION = 2
+
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_MODE_RE = re.compile(r"[0-7]{6}")
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_UNRESOLVED_REASONS = frozenset(
+    {
+        "unknown_path_semantics",
+        "invalid_prefix",
+        "ambiguous_paths",
+        "conflicting_paths",
+        "undecodable_path",
+    }
+)
 
 
 def _checksum(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical_json(payload)).hexdigest()
 
 
-def _counts(facts: ComparisonFacts) -> dict[str, int]:
+def _counts(facts: EvidenceFacts) -> dict[str, int]:
     return {
         "sections": len(facts.sections),
-        "edit_blocks": sum(len(section.edits or []) for section in facts.sections),
+        "edit_blocks": sum(len(section.edits or ()) for section in facts.sections),
         "omissions": facts.omissions,
+        "unresolved_sides": facts.unresolved_sides,
+        "gaps": len(facts.gaps),
+        "unassigned_gaps": facts.unassigned_gaps,
     }
 
 
-def _receipt(comparison: Comparison) -> dict[str, Any]:
+def _receipt(comparison: EvidenceComparison) -> dict[str, Any]:
     return {
         "format": FORMAT,
         "format_version": FORMAT_VERSION,
         "parser_compatibility": comparison.facts.parser_compatibility,
         "snapshot_id": comparison.snapshot_id,
         "patch_sha256": comparison.facts.patch_sha256,
+        "patch_length": comparison.facts.patch_length,
         "counts": _counts(comparison.facts),
     }
 
@@ -97,7 +114,7 @@ def _publish_atomic(content: bytes, destination: str) -> None:
             os.unlink(staging_path)
 
 
-def publish(comparison: Comparison, destination: str) -> dict[str, Any]:
+def publish(comparison: EvidenceComparison, destination: str) -> dict[str, Any]:
     receipt = _receipt(comparison)
     payload = {
         **receipt,
@@ -115,10 +132,6 @@ def _object(value: Any, context: str, *fields: str) -> dict[str, Any]:
     return value
 
 
-def _digest_string(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
-
-
 def _range(value: Any) -> LineRange | None:
     if value is None:
         return None
@@ -129,145 +142,442 @@ def _range(value: Any) -> LineRange | None:
     return LineRange(start, end)
 
 
-def _section(value: Any, ordinal: int) -> SectionFacts:
+def _byte_range(value: Any, context: str, patch_length: int) -> ByteRange:
+    record = _object(value, context, "start", "end")
+    start, end = record["start"], record["end"]
+    if (
+        type(start) is not int
+        or type(end) is not int
+        or not 0 <= start < end <= patch_length
+    ):
+        raise ValueError(f"Invalid {context} in saved comparison")
+    return ByteRange(start, end)
+
+
+def _path_evidence(value: Any, paths_setting: PathSemantics) -> PathEvidence:
+    record = _object(
+        value, "path evidence", "present", "status", "path", "reason", "labels"
+    )
+    present = record["present"]
+    status_raw = record["status"]
+    path = record["path"]
+    reason = record["reason"]
+    raw_labels = record["labels"]
+    if type(present) is not bool or not isinstance(raw_labels, list) or not raw_labels:
+        raise ValueError("Invalid path evidence fields in saved comparison")
+
+    labels_list: list[PathLabel] = []
+    for item in raw_labels:
+        entry = _object(item, "path label", "raw", "decoded")
+        raw, decoded = entry["raw"], entry["decoded"]
+        if not isinstance(raw, str) or not raw or "\0" in raw:
+            raise ValueError("Invalid raw path label in saved comparison")
+        if decoded is not None and (
+            not isinstance(decoded, str) or not decoded or "\0" in decoded
+        ):
+            raise ValueError("Invalid decoded path label in saved comparison")
+        labels_list.append(PathLabel(raw, decoded))
+    labels = tuple(labels_list)
+    if len(set(labels)) != len(labels):
+        raise ValueError("Duplicate path labels in saved comparison")
+
+    status: Literal["resolved", "absent", "unresolved"]
+    if not present:
+        if status_raw != "absent" or path is not None or reason is not None:
+            raise ValueError("Inconsistent absent side in saved comparison")
+        status = "absent"
+    elif status_raw == "resolved":
+        if not isinstance(path, str) or not path or "\0" in path or reason is not None:
+            raise ValueError("Inconsistent resolved side in saved comparison")
+        status = "resolved"
+    elif status_raw == "unresolved":
+        if (
+            path is not None
+            or not isinstance(reason, str)
+            or reason not in _UNRESOLVED_REASONS
+        ):
+            raise ValueError("Inconsistent unresolved side in saved comparison")
+        if reason == "unknown_path_semantics" and paths_setting != "unknown":
+            raise ValueError("Invalid unknown-path reason in saved comparison")
+        if reason == "invalid_prefix" and paths_setting != "git":
+            raise ValueError("Invalid prefix reason in saved comparison")
+        status = "unresolved"
+    else:
+        raise ValueError("Invalid side status in saved comparison")
+    return PathEvidence(present, status, path, reason, labels)
+
+
+def _git_label(
+    value: Any,
+    declared: GitObjectFormat,
+    present: bool,
+    mode: str | None,
+) -> GitLabel | None:
+    if value is None:
+        return None
+    record = _object(value, "Git object label", "raw", "status", "algorithm", "reason")
+    raw = record["raw"]
+    if not isinstance(raw, str) or not raw or any(char in raw for char in " .\0\n\r"):
+        raise ValueError("Invalid Git object label in saved comparison")
+    expected = classify_git_label(raw, declared, present, mode)
+    if (
+        record["status"] != expected.status
+        or record["algorithm"] != expected.algorithm
+        or record["reason"] != expected.reason
+    ):
+        raise ValueError("Git object label classification mismatch in saved comparison")
+    return expected
+
+
+_T = TypeVar("_T", bound=str)
+_SECTION_KINDS: dict[str, SectionKind] = {
+    "add": "add",
+    "delete": "delete",
+    "modify": "modify",
+    "rename": "rename",
+    "copy": "copy",
+    "mode": "mode",
+}
+_GAP_KINDS: dict[str, GapKind] = {
+    "bom": "bom",
+    "preamble": "preamble",
+    "signature": "signature",
+    "unassigned": "unassigned",
+}
+_DECODING_POLICIES: dict[str, Literal["auto", "explicit"]] = {
+    "auto": "auto",
+    "explicit": "explicit",
+}
+_PATH_SEMANTICS_MAP: dict[str, PathSemantics] = {
+    "git": "git",
+    "literal": "literal",
+    "unknown": "unknown",
+}
+_GIT_OBJECT_FORMATS_MAP: dict[str, GitObjectFormat] = {
+    "sha1": "sha1",
+    "sha256": "sha256",
+    "unknown": "unknown",
+}
+
+
+def _literal(value: Any, allowed: dict[str, _T], context: str) -> _T:
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"Invalid {context} in saved comparison")
+    return allowed[value]
+
+
+def _parse_settings(value: Any) -> EvidenceSettings:
     record = _object(
         value,
-        "section",
+        "evidence settings",
+        "encoding",
+        "decoding_policy",
+        "paths",
+        "git_object_format",
+    )
+    encoding = record["encoding"]
+    if not isinstance(encoding, str) or encoding not in SUPPORTED_CODECS:
+        raise ValueError("Invalid patch encoding in saved comparison")
+    return EvidenceSettings(
+        encoding,
+        _literal(record["decoding_policy"], _DECODING_POLICIES, "decoding policy"),
+        _literal(record["paths"], _PATH_SEMANTICS_MAP, "path semantics"),
+        _literal(
+            record["git_object_format"], _GIT_OBJECT_FORMATS_MAP, "Git object format"
+        ),
+    )
+
+
+def _section(
+    value: Any, ordinal: int, settings: EvidenceSettings, patch_length: int
+) -> SectionEvidence:
+    record = _object(
+        value,
+        "section evidence",
         "id",
+        "span",
+        "sha256",
         "kind",
-        "old_path",
-        "new_path",
+        "old",
+        "new",
         "old_mode",
         "new_mode",
         "binary",
+        "old_label",
+        "new_label",
         "coordinate_status",
         "reason",
         "edits",
     )
     if type(record["id"]) is not int or record["id"] != ordinal:
         raise ValueError("Invalid section ID in saved comparison")
-    kind = record["kind"]
-    if kind not in ("add", "delete", "modify", "rename", "copy", "mode", "unsupported"):
-        raise ValueError("Invalid section kind in saved comparison")
-    paths = (record["old_path"], record["new_path"])
-    modes = (record["old_mode"], record["new_mode"])
-    for path, mode in zip(paths, modes):
-        if path is not None and (not isinstance(path, str) or not path or "\0" in path):
-            raise ValueError("Invalid section path in saved comparison")
+    span = _byte_range(record["span"], "section span", patch_length)
+    sha256 = record["sha256"]
+    if not isinstance(sha256, str) or _DIGEST_RE.fullmatch(sha256) is None:
+        raise ValueError("Invalid section digest in saved comparison")
+    kind = _literal(record["kind"], _SECTION_KINDS, "section kind")
+    old = _path_evidence(record["old"], settings.paths)
+    new = _path_evidence(record["new"], settings.paths)
+    if not old.present and not new.present:
+        raise ValueError("Section has no present sides in saved comparison")
+    if (kind == "add") != (not old.present and new.present) or (kind == "delete") != (
+        old.present and not new.present
+    ):
+        raise ValueError("Inconsistent section side presence and kind")
+    if (
+        kind in ("rename", "copy")
+        and old.status == "resolved"
+        and new.status == "resolved"
+        and old.path == new.path
+    ):
+        raise ValueError("Invalid rename or copy with identical resolved paths")
+
+    old_mode, new_mode = record["old_mode"], record["new_mode"]
+    for side, mode in ((old, old_mode), (new, new_mode)):
         if mode is not None and (
-            path is None
+            not side.present
             or not isinstance(mode, str)
-            or not re.fullmatch(r"[0-7]{6}", mode)
+            or _MODE_RE.fullmatch(mode) is None
         ):
             raise ValueError("Invalid section mode in saved comparison")
-    if paths == (None, None) or (
-        kind != "unsupported"
-        and (
-            (paths[0] is None) != (kind == "add")
-            or (paths[1] is None) != (kind == "delete")
-        )
-    ):
-        raise ValueError("Invalid section sides in saved comparison")
-    if kind in ("rename", "copy") and paths[0] == paths[1]:
-        raise ValueError("Invalid rename or copy in saved comparison")
-    if type(record["binary"]) is not bool:
+    if old.present and new.present and (old_mode is None) != (new_mode is None):
+        raise ValueError("Unpaired two-sided modes in saved comparison")
+
+    binary = record["binary"]
+    if type(binary) is not bool:
         raise ValueError("Invalid binary flag in saved comparison")
-    reason: str | None
-    if "160000" in modes:
-        if kind != "unsupported":
-            raise ValueError("Invalid gitlink section in saved comparison")
-        reason = "unsupported_gitlink"
-    elif kind == "unsupported":
-        if None not in paths or not any(modes) or record["binary"]:
-            raise ValueError("Invalid unsupported section in saved comparison")
-        reason = "unconfirmed_empty_file"
-    else:
-        reason = "binary" if record["binary"] else None
-    status: Literal["available", "unavailable"] = (
-        "unavailable" if reason else "available"
+
+    if (record["old_label"] is None) != (record["new_label"] is None):
+        raise ValueError("Unpaired Git object labels in saved comparison")
+    old_label = _git_label(
+        record["old_label"], settings.git_object_format, old.present, old_mode
     )
-    if record["reason"] != reason or record["coordinate_status"] != status:
+    new_label = _git_label(
+        record["new_label"], settings.git_object_format, new.present, new_mode
+    )
+
+    reason_raw = record["reason"]
+    if reason_raw is not None and not isinstance(reason_raw, str):
+        raise ValueError("Invalid section reason in saved comparison")
+
+    if kind == "mode" and (
+        old_mode is None or new_mode is None or old_mode == new_mode or binary
+    ):
+        raise ValueError("Invalid mode-only section in saved comparison")
+
+    expected_reason: str | None
+    if "160000" in (old_mode, new_mode):
+        expected_reason = "unsupported_gitlink"
+    elif binary:
+        expected_reason = "binary"
+    elif reason_raw == "unconfirmed_empty_file":
+        present_mode = new_mode if kind == "add" else old_mode
+        if (
+            kind not in ("add", "delete")
+            or present_mode is None
+            or is_known_empty_file(old_label, new_label, kind == "add")
+        ):
+            raise ValueError(
+                "Invalid unconfirmed empty-file section in saved comparison"
+            )
+        expected_reason = "unconfirmed_empty_file"
+    else:
+        expected_reason = None
+
+    coordinate_status: Literal["available", "unavailable"] = (
+        "available" if expected_reason is None else "unavailable"
+    )
+    if (
+        reason_raw != expected_reason
+        or record["coordinate_status"] != coordinate_status
+    ):
         raise ValueError("Invalid coordinate outcome in saved comparison")
 
-    edits = None
-    if reason:
+    edits: tuple[EditBlock, ...] | None
+    if coordinate_status == "unavailable":
         if record["edits"] is not None:
-            raise ValueError("Unavailable section contains edits")
+            raise ValueError("Unavailable section contains edits in saved comparison")
+        edits = None
     else:
         if not isinstance(record["edits"], list):
-            raise ValueError("Available section requires edits")
-        edits = []
+            raise ValueError("Available section requires edits in saved comparison")
+        blocks: list[EditBlock] = []
         ends = [0, 0]
-        for edit in record["edits"]:
-            block = _object(edit, "edit block", "old", "new")
-            old, new = _range(block["old"]), _range(block["new"])
-            if old is None and new is None:
+        sides = (old, new)
+        for item in record["edits"]:
+            block = _object(item, "edit block", "old", "new")
+            old_rng, new_rng = _range(block["old"]), _range(block["new"])
+            if old_rng is None and new_rng is None:
                 raise ValueError("Empty edit block in saved comparison")
-            for side, span in enumerate((old, new)):
-                if span is None:
+            for side_index, line_span in enumerate((old_rng, new_rng)):
+                if line_span is None:
                     continue
-                if paths[side] is None or span.start_line <= ends[side]:
+                side = sides[side_index]
+                other = sides[1 - side_index]
+                if not side.present or line_span.start_line <= ends[side_index]:
                     raise ValueError(
                         "Invalid edit order or absent side in saved comparison"
                     )
-                if None in paths and span.start_line != ends[side] + 1:
+                if not other.present and line_span.start_line != ends[side_index] + 1:
                     raise ValueError("Gap in added or deleted file edits")
-                ends[side] = span.end_line
-            edits.append(EditBlock(old, new))
-    if kind == "mode" and (edits != [] or modes[0] == modes[1]):
-        raise ValueError("Invalid mode-only section in saved comparison")
-    return SectionFacts(
-        ordinal, kind, *paths, *modes, record["binary"], status, reason, edits
+                ends[side_index] = line_span.end_line
+            blocks.append(EditBlock(old_rng, new_rng))
+        edits = tuple(blocks)
+        if kind == "mode" and edits:
+            raise ValueError("Invalid mode-only section in saved comparison")
+        if kind == "modify" and not edits:
+            raise ValueError("Modify section requires edits in saved comparison")
+        if (
+            kind in ("add", "delete")
+            and not edits
+            and not is_known_empty_file(old_label, new_label, kind == "add")
+        ):
+            raise ValueError("Empty add or delete lacks empty-blob evidence")
+        if (
+            kind in ("mode", "rename", "copy")
+            and not edits
+            and old_label is not None
+            and new_label is not None
+            and old_label.raw != new_label.raw
+        ):
+            raise ValueError(
+                "Zero-edit mode, rename, or copy section has differing Git labels"
+            )
+
+    return SectionEvidence(
+        ordinal,
+        span,
+        sha256,
+        kind,
+        old,
+        new,
+        old_mode,
+        new_mode,
+        binary,
+        old_label,
+        new_label,
+        coordinate_status,
+        expected_reason,
+        edits,
     )
 
 
-def _facts(value: Any) -> ComparisonFacts:
+def _facts(value: Any) -> EvidenceFacts:
     record = _object(
         value,
-        "facts",
+        "evidence facts",
+        "patch_length",
         "patch_sha256",
         "parser_compatibility",
         "settings",
         "sections",
-        "omissions",
+        "gaps",
     )
-    if not _digest_string(record["patch_sha256"]):
+    patch_length = record["patch_length"]
+    patch_sha256 = record["patch_sha256"]
+    if type(patch_length) is not int or patch_length < 0:
+        raise ValueError("Invalid patch length in saved comparison")
+    if not isinstance(patch_sha256, str) or _DIGEST_RE.fullmatch(patch_sha256) is None:
         raise ValueError("Invalid patch digest in saved comparison")
     if (
         type(record["parser_compatibility"]) is not int
         or record["parser_compatibility"] != PARSER_COMPATIBILITY
     ):
         raise ValueError("Unsupported parser compatibility in saved comparison")
-    settings = _object(
-        record["settings"], "extraction settings", "encoding", "decoding_policy"
+    settings = _parse_settings(record["settings"])
+    if type(record["sections"]) is not list or type(record["gaps"]) is not list:
+        raise ValueError("Invalid sections or gaps list in saved comparison")
+
+    if patch_length == 0:
+        if (
+            patch_sha256 != _EMPTY_SHA256
+            or record["sections"]
+            or record["gaps"]
+            or (settings.decoding_policy == "auto" and settings.encoding != "utf-8")
+        ):
+            raise ValueError("Inconsistent empty comparison in saved comparison")
+        return EvidenceFacts(0, patch_sha256, PARSER_COMPATIBILITY, settings, (), ())
+
+    if patch_sha256 == _EMPTY_SHA256 or not record["sections"]:
+        raise ValueError("Nonempty comparison requires sections and non-empty digest")
+
+    sections = tuple(
+        _section(item, ordinal, settings, patch_length)
+        for ordinal, item in enumerate(record["sections"], 1)
     )
-    encoding, policy = settings["encoding"], settings["decoding_policy"]
-    if (
-        not isinstance(encoding, str)
-        or encoding == "utf-7"
-        or policy not in ("auto", "explicit")
+    for previous, current in itertools.pairwise(sections):
+        if previous.span.end > current.span.start:
+            raise ValueError(
+                "Overlapping or unordered section spans in saved comparison"
+            )
+
+    gaps_list: list[PatchGap] = []
+    for item in record["gaps"]:
+        entry = _object(item, "patch gap", "span", "kind")
+        gaps_list.append(
+            PatchGap(
+                _byte_range(entry["span"], "gap span", patch_length),
+                _literal(entry["kind"], _GAP_KINDS, "patch gap kind"),
+            )
+        )
+    gaps = tuple(gaps_list)
+    for previous_gap, current_gap in itertools.pairwise(gaps):
+        if previous_gap.span.end > current_gap.span.start:
+            raise ValueError("Overlapping or unordered gap spans in saved comparison")
+        if (
+            previous_gap.kind == "unassigned"
+            and current_gap.kind == "unassigned"
+            and previous_gap.span.end == current_gap.span.start
+        ):
+            raise ValueError("Adjacent unassigned gaps in saved comparison")
+
+    _, expected_bom = SUPPORTED_CODECS[settings.encoding]
+    bom_gaps = [gap for gap in gaps if gap.kind == "bom"]
+    bom_end = 0
+    if bom_gaps:
+        if (
+            expected_bom is None
+            or len(bom_gaps) != 1
+            or gaps[0] != bom_gaps[0]
+            or bom_gaps[0].span != ByteRange(0, len(expected_bom))
+        ):
+            raise ValueError("Inconsistent BOM gap accounting in saved comparison")
+        bom_end = len(expected_bom)
+    elif settings.decoding_policy == "auto" and settings.encoding != "utf-8":
+        raise ValueError(
+            "Auto non-UTF-8 encoding requires a BOM gap in saved comparison"
+        )
+
+    preamble_gaps = [gap for gap in gaps if gap.kind == "preamble"]
+    if len(preamble_gaps) > 1 or (
+        preamble_gaps and preamble_gaps[0].span.start != bom_end
     ):
-        raise ValueError("Invalid extraction settings in saved comparison")
-    try:
-        if codecs.lookup(encoding).name != encoding:
-            raise LookupError
-        b"".decode(encoding)
-    except (LookupError, UnicodeError):
-        raise ValueError("Invalid patch encoding in saved comparison") from None
-    if not isinstance(record["sections"], list):
-        raise TypeError("Invalid section list in saved comparison")
-    sections = [_section(section, i) for i, section in enumerate(record["sections"], 1)]
-    if (record["patch_sha256"] == hashlib.sha256(b"").hexdigest()) != (not sections):
-        raise ValueError("Inconsistent empty comparison")
-    omissions = sum(section.kind == "unsupported" for section in sections)
-    if type(record["omissions"]) is not int or record["omissions"] != omissions:
-        raise ValueError("Invalid omission count in saved comparison")
-    return ComparisonFacts(
-        record["patch_sha256"],
-        PARSER_COMPATIBILITY,
-        ExtractionSettings(encoding, policy),
-        sections,
-        omissions,
+        raise ValueError("Inconsistent preamble gap in saved comparison")
+
+    signature_gaps = [gap for gap in gaps if gap.kind == "signature"]
+    if len(signature_gaps) > 1 or (
+        signature_gaps
+        and (
+            signature_gaps[0].span.end != patch_length
+            or signature_gaps[0].span.start < sections[-1].span.end
+        )
+    ):
+        raise ValueError("Inconsistent signature gap in saved comparison")
+
+    spans = sorted(
+        [section.span for section in sections] + [gap.span for gap in gaps],
+        key=lambda item: (item.start, item.end),
+    )
+    if spans[0].start != 0 or spans[-1].end != patch_length:
+        raise ValueError("Incomplete byte coverage in saved comparison")
+    for first_span, next_span in itertools.pairwise(spans):
+        if first_span.end != next_span.start:
+            raise ValueError(
+                "Noncontiguous or overlapping byte coverage in saved comparison"
+            )
+
+    return EvidenceFacts(
+        patch_length, patch_sha256, PARSER_COMPATIBILITY, settings, sections, gaps
     )
 
 
@@ -292,8 +602,12 @@ def _provenance(value: Any) -> Provenance:
 
 
 def read_saved(
-    path: str, expected_id: str | None, verify_patch: str | None
-) -> Comparison:
+    path: str,
+    expected_id: str | None,
+    verify_patch: str | None,
+    *,
+    require_body: bool = False,
+) -> VerifiedEvidence:
     content = read_local_bytes(path)
     try:
         record = strict_json(content)
@@ -305,10 +619,10 @@ def read_saved(
         isinstance(record, dict)
         and record.get("format") == FORMAT
         and type(record.get("format_version")) is int
-        and record.get("format_version") == EVIDENCE_FORMAT_VERSION
+        and record.get("format_version") == 1
     ):
         raise ValueError(
-            "Unsupported saved comparison format; format version 2 requires --evidence"
+            "Unsupported saved comparison format version 1; regenerate a format 2 file from the original patch with 'diffchunk-mcp cli index --patch <patch> --out <file>'"
         )
     payload = _object(
         record,
@@ -318,6 +632,7 @@ def read_saved(
         "parser_compatibility",
         "snapshot_id",
         "patch_sha256",
+        "patch_length",
         "counts",
         "facts",
         "provenance",
@@ -336,352 +651,10 @@ def read_saved(
         raise ValueError("Unsupported parser compatibility in saved comparison")
     if payload.pop("integrity") != _checksum(payload):
         raise ValueError("Saved comparison integrity mismatch")
-    comparison = Comparison(
+    comparison = EvidenceComparison(
         _facts(payload["facts"]), _provenance(payload["provenance"])
     )
     receipt = _receipt(comparison)
-    counts = _object(
-        payload["counts"], "counts", "sections", "edit_blocks", "omissions"
-    )
-    if (
-        any(type(count) is not int for count in counts.values())
-        or counts != receipt["counts"]
-    ):
-        raise ValueError("Invalid counts in saved comparison")
-    if (
-        payload["patch_sha256"] != receipt["patch_sha256"]
-        or payload["snapshot_id"] != receipt["snapshot_id"]
-    ):
-        raise ValueError("Saved comparison identity mismatch")
-    if expected_id is not None and expected_id != receipt["snapshot_id"]:
-        raise ValueError("Expected snapshot ID does not match saved comparison")
-    if (
-        verify_patch is not None
-        and hashlib.sha256(read_local_bytes(verify_patch)).hexdigest()
-        != comparison.facts.patch_sha256
-    ):
-        raise ValueError("Patch digest does not match saved comparison")
-    return comparison
-
-
-def inspect_saved(comparison: Comparison, patch_verified: bool) -> dict[str, Any]:
-    facts = comparison.facts
-    return {
-        **_receipt(comparison),
-        "patch_verified": patch_verified,
-        "provenance": asdict(comparison.provenance),
-        "settings": asdict(facts.settings),
-        "scope": {
-            "sections": len(facts.sections),
-            "omissions": facts.omissions,
-            "complete": facts.omissions == 0,
-        },
-        "omissions_by_reason": dict(
-            Counter(
-                section.reason
-                for section in facts.sections
-                if section.kind == "unsupported"
-            )
-        ),
-    }
-
-
-def _evidence_counts(facts: EvidenceFacts) -> dict[str, int]:
-    return {
-        "sections": len(facts.sections),
-        "edit_blocks": sum(len(section.edits or ()) for section in facts.sections),
-        "omissions": facts.omissions,
-        "unresolved_sides": sum(
-            side.status == "unresolved"
-            for section in facts.sections
-            for side in (section.old, section.new)
-        ),
-        "gaps": len(facts.gaps),
-        "unassigned_gaps": sum(gap.kind == "unassigned" for gap in facts.gaps),
-    }
-
-
-def _evidence_receipt(comparison: EvidenceComparison) -> dict[str, Any]:
-    return {
-        "format": FORMAT,
-        "format_version": EVIDENCE_FORMAT_VERSION,
-        "parser_compatibility": comparison.facts.parser_compatibility,
-        "snapshot_id": comparison.snapshot_id,
-        "patch_sha256": comparison.facts.patch_sha256,
-        "patch_length": comparison.facts.patch_length,
-        "counts": _evidence_counts(comparison.facts),
-    }
-
-
-def publish_evidence(
-    comparison: EvidenceComparison, destination: str
-) -> dict[str, Any]:
-    validate_evidence_facts(comparison.facts)
-    receipt = _evidence_receipt(comparison)
-    payload = {
-        **receipt,
-        "facts": asdict(comparison.facts),
-        "provenance": asdict(comparison.provenance),
-    }
-    content = canonical_json({**payload, "integrity": _checksum(payload)})
-    _publish_atomic(content, destination)
-    return receipt
-
-
-def _byte_range(value: Any, context: str) -> ByteRange:
-    record = _object(value, context, "start", "end")
-    start, end = record["start"], record["end"]
-    if type(start) is not int or type(end) is not int:
-        raise ValueError(f"Invalid {context} in saved evidence")
-    return ByteRange(start, end)
-
-
-def _path_label(value: Any) -> PathLabel:
-    record = _object(value, "path label", "raw", "decoded")
-    raw, decoded = record["raw"], record["decoded"]
-    if not isinstance(raw, str) or (
-        decoded is not None and not isinstance(decoded, str)
-    ):
-        raise ValueError("Invalid path label in saved evidence")
-    return PathLabel(raw, decoded)
-
-
-def _path_evidence(value: Any) -> PathEvidence:
-    record = _object(
-        value, "path evidence", "present", "status", "path", "reason", "labels"
-    )
-    if (
-        type(record["present"]) is not bool
-        or not isinstance(record["status"], str)
-        or (record["path"] is not None and not isinstance(record["path"], str))
-        or (record["reason"] is not None and not isinstance(record["reason"], str))
-        or not isinstance(record["labels"], list)
-    ):
-        raise ValueError("Invalid path evidence fields in saved evidence")
-    labels = tuple(_path_label(label) for label in record["labels"])
-    return PathEvidence(
-        record["present"],
-        record["status"],  # type: ignore[arg-type]
-        record["path"],
-        record["reason"],
-        labels,
-    )
-
-
-def _git_label(value: Any) -> GitLabel | None:
-    if value is None:
-        return None
-    record = _object(value, "Git object label", "raw", "status", "algorithm", "reason")
-    if (
-        not isinstance(record["raw"], str)
-        or not isinstance(record["status"], str)
-        or (
-            record["algorithm"] is not None and not isinstance(record["algorithm"], str)
-        )
-        or (record["reason"] is not None and not isinstance(record["reason"], str))
-    ):
-        raise ValueError("Invalid Git object label fields in saved evidence")
-    return GitLabel(
-        record["raw"],
-        record["status"],  # type: ignore[arg-type]
-        record["algorithm"],  # type: ignore[arg-type]
-        record["reason"],
-    )
-
-
-def _evidence_section(value: Any) -> SectionEvidence:
-    record = _object(
-        value,
-        "section evidence",
-        "id",
-        "span",
-        "sha256",
-        "kind",
-        "change_kind",
-        "old",
-        "new",
-        "old_mode",
-        "new_mode",
-        "binary",
-        "old_label",
-        "new_label",
-        "coordinate_status",
-        "text_status",
-        "reason",
-        "edits",
-    )
-    if (
-        type(record["id"]) is not int
-        or not isinstance(record["sha256"], str)
-        or not isinstance(record["kind"], str)
-        or not isinstance(record["change_kind"], str)
-        or (record["old_mode"] is not None and not isinstance(record["old_mode"], str))
-        or (record["new_mode"] is not None and not isinstance(record["new_mode"], str))
-        or type(record["binary"]) is not bool
-        or not isinstance(record["coordinate_status"], str)
-        or not isinstance(record["text_status"], str)
-        or (record["reason"] is not None and not isinstance(record["reason"], str))
-    ):
-        raise ValueError("Invalid section evidence fields in saved evidence")
-
-    edits: tuple[EditBlock, ...] | None
-    if record["edits"] is None:
-        edits = None
-    elif isinstance(record["edits"], list):
-        blocks = []
-        for item in record["edits"]:
-            block = _object(item, "edit block", "old", "new")
-            blocks.append(EditBlock(_range(block["old"]), _range(block["new"])))
-        edits = tuple(blocks)
-    else:
-        raise ValueError("Invalid edits field in saved evidence")
-
-    return SectionEvidence(
-        record["id"],
-        _byte_range(record["span"], "section span"),
-        record["sha256"],
-        record["kind"],  # type: ignore[arg-type]
-        record["change_kind"],  # type: ignore[arg-type]
-        _path_evidence(record["old"]),
-        _path_evidence(record["new"]),
-        record["old_mode"],
-        record["new_mode"],
-        record["binary"],
-        _git_label(record["old_label"]),
-        _git_label(record["new_label"]),
-        record["coordinate_status"],  # type: ignore[arg-type]
-        record["text_status"],  # type: ignore[arg-type]
-        record["reason"],
-        edits,
-    )
-
-
-def _patch_gap(value: Any) -> PatchGap:
-    record = _object(value, "patch gap", "span", "kind", "reason")
-    if not isinstance(record["kind"], str) or not isinstance(record["reason"], str):
-        raise TypeError("Invalid patch gap fields in saved evidence")
-    return PatchGap(
-        _byte_range(record["span"], "gap span"),
-        record["kind"],  # type: ignore[arg-type]
-        record["reason"],
-    )
-
-
-def _evidence_facts(value: Any) -> EvidenceFacts:
-    record = _object(
-        value,
-        "evidence facts",
-        "patch_length",
-        "patch_sha256",
-        "parser_compatibility",
-        "settings",
-        "sections",
-        "gaps",
-    )
-    if (
-        type(record["patch_length"]) is not int
-        or not isinstance(record["patch_sha256"], str)
-        or type(record["parser_compatibility"]) is not int
-        or not isinstance(record["sections"], list)
-        or not isinstance(record["gaps"], list)
-    ):
-        raise ValueError("Invalid evidence facts fields in saved evidence")
-    settings_record = _object(
-        record["settings"],
-        "evidence settings",
-        "encoding",
-        "decoding_policy",
-        "line_encoding",
-        "bom_length",
-        "framing",
-        "paths",
-        "git_object_format",
-    )
-    if (
-        not isinstance(settings_record["encoding"], str)
-        or not isinstance(settings_record["decoding_policy"], str)
-        or not isinstance(settings_record["line_encoding"], str)
-        or type(settings_record["bom_length"]) is not int
-        or not isinstance(settings_record["framing"], str)
-        or not isinstance(settings_record["paths"], str)
-        or not isinstance(settings_record["git_object_format"], str)
-    ):
-        raise ValueError("Invalid evidence settings fields in saved evidence")
-    settings = EvidenceSettings(
-        settings_record["encoding"],
-        settings_record["decoding_policy"],  # type: ignore[arg-type]
-        settings_record["line_encoding"],
-        settings_record["bom_length"],
-        settings_record["framing"],  # type: ignore[arg-type]
-        settings_record["paths"],  # type: ignore[arg-type]
-        settings_record["git_object_format"],  # type: ignore[arg-type]
-    )
-    facts = EvidenceFacts(
-        record["patch_length"],
-        record["patch_sha256"],
-        record["parser_compatibility"],
-        settings,
-        tuple(_evidence_section(section) for section in record["sections"]),
-        tuple(_patch_gap(gap) for gap in record["gaps"]),
-    )
-    validate_evidence_facts(facts)
-    return facts
-
-
-def read_saved_evidence(
-    path: str,
-    expected_id: str | None,
-    verify_patch: str | None,
-    *,
-    require_body: bool = False,
-) -> VerifiedEvidence:
-    content = read_local_bytes(path)
-    try:
-        record = strict_json(content)
-        if canonical_json(record) != content:
-            raise ValueError
-    except (ValueError, RecursionError, UnicodeError):
-        raise ValueError("Malformed or noncanonical saved evidence") from None
-    if (
-        isinstance(record, dict)
-        and record.get("format") == FORMAT
-        and type(record.get("format_version")) is int
-        and record.get("format_version") == FORMAT_VERSION
-    ):
-        raise ValueError(
-            "Unsupported saved evidence format; format version 1 requires legacy mode without --evidence"
-        )
-    payload = _object(
-        record,
-        "header",
-        "format",
-        "format_version",
-        "parser_compatibility",
-        "snapshot_id",
-        "patch_sha256",
-        "patch_length",
-        "counts",
-        "facts",
-        "provenance",
-        "integrity",
-    )
-    if (
-        payload["format"] != FORMAT
-        or type(payload["format_version"]) is not int
-        or payload["format_version"] != EVIDENCE_FORMAT_VERSION
-    ):
-        raise ValueError("Unsupported saved evidence format")
-    if (
-        type(payload["parser_compatibility"]) is not int
-        or payload["parser_compatibility"] != EVIDENCE_PARSER_COMPATIBILITY
-    ):
-        raise ValueError("Unsupported parser compatibility in saved evidence")
-    if payload.pop("integrity") != _checksum(payload):
-        raise ValueError("Saved evidence integrity mismatch")
-    comparison = EvidenceComparison(
-        _evidence_facts(payload["facts"]), _provenance(payload["provenance"])
-    )
-    receipt = _evidence_receipt(comparison)
     counts = _object(
         payload["counts"],
         "counts",
@@ -696,24 +669,22 @@ def read_saved_evidence(
         any(type(count) is not int for count in counts.values())
         or counts != receipt["counts"]
     ):
-        raise ValueError("Invalid counts in saved evidence")
+        raise ValueError("Invalid counts in saved comparison")
     if (
         payload["patch_sha256"] != receipt["patch_sha256"]
         or type(payload["patch_length"]) is not int
         or payload["patch_length"] != receipt["patch_length"]
         or payload["snapshot_id"] != receipt["snapshot_id"]
     ):
-        raise ValueError("Saved evidence identity mismatch")
+        raise ValueError("Saved comparison identity mismatch")
     if require_body and expected_id is None:
         raise ValueError(
-            "Expected snapshot ID is required for body-dependent evidence operations"
+            "Expected snapshot ID is required for body-dependent operations"
         )
     if expected_id is not None and expected_id != receipt["snapshot_id"]:
         raise ValueError("Expected snapshot ID does not match saved comparison")
     if require_body and verify_patch is None:
-        raise ValueError(
-            "Original patch is required for body-dependent evidence operations"
-        )
+        raise ValueError("Original patch is required for body-dependent operations")
     if verify_patch is not None:
         patch_bytes = read_local_bytes(verify_patch)
         if (
@@ -728,7 +699,7 @@ def read_saved_evidence(
             )
             if (
                 replayed.facts != comparison.facts
-                or _evidence_receipt(replayed_comparison) != receipt
+                or _receipt(replayed_comparison) != receipt
             ):
                 raise ValueError("Replayed patch facts do not match saved comparison")
             return VerifiedEvidence(comparison, True, patch_bytes, replayed)
@@ -736,21 +707,17 @@ def read_saved_evidence(
     return VerifiedEvidence(comparison, False, None, None)
 
 
-def inspect_saved_evidence(verified: VerifiedEvidence) -> dict[str, Any]:
+def inspect_saved(verified: VerifiedEvidence) -> dict[str, Any]:
     comparison = verified.comparison
     facts = comparison.facts
     return {
-        **_evidence_receipt(comparison),
+        **_receipt(comparison),
         "patch_verified": verified.patch_verified,
         "provenance": asdict(comparison.provenance),
         "settings": asdict(facts.settings),
         "scope": evidence_scope(facts),
         "omissions_by_reason": dict(
-            Counter(
-                section.reason
-                for section in facts.sections
-                if section.kind == "unsupported"
-            )
+            Counter(section.reason for section in facts.sections if section.unsupported)
         ),
         "gaps_by_kind": dict(Counter(gap.kind for gap in facts.gaps)),
     }

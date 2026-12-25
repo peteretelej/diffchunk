@@ -93,18 +93,21 @@ Errors go to standard error. In scripts, check the exit code before reading JSON
 
 ## Capabilities
 
-Run `info` without a file to check the installed `package_version`.
+Run `info` without a file to check the installed `package_version` and comparison capabilities.
 Before using a saved comparison, check these fields in `result`.
 
-| Field | Required for format 1 |
+| Field | Current value |
 | --- | --- |
-| `operations` | Includes `info`, `index` and `lookup` |
+| `operations` | Includes `info`, `index`, `lookup` and all six live navigation commands |
 | `response_version` | 1 |
-| `parser_compatibility` | 1. A null value means comparison lookup is unavailable |
-| `writable_formats` | Includes 1 if you need to create a comparison |
-| `readable_formats` | Includes 1 if you need to open a comparison |
+| `parser_compatibility` | 2 |
+| `writable_formats` | `[2]` |
+| `readable_formats` | `[2]` |
+| `path_semantics` | `["git", "literal", "unknown"]` |
+| `git_object_formats` | `["sha1", "sha256", "unknown"]` |
+| `projections` | `["inventory", "detail", "bytes", "agreement"]` |
 
-For opt-in format 2 patch evidence capabilities (`evidence_version`, `parser_compatibility: 2`, `path_semantics`, `git_object_formats` and `projections`), run `diffchunk-mcp cli info --evidence`. See [versioned patch evidence](lookup.md#versioned-patch-evidence).
+Saved comparison format 1 is retired. Opening a format 1 file fails without modifying the file; regenerate a format 2 file from the original patch with `diffchunk-mcp cli index`. See [Lookup reference](lookup.md).
 
 When launching from another process, use the full path to the executable, close standard input, capture both output streams and set a timeout.
 Treat timeouts and unexpected responses as failures. You can still use a working MCP client to read the original patch.

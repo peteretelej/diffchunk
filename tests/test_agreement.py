@@ -634,7 +634,8 @@ def test_binary_gitlink_undecodable_transport_and_encoding_boundaries():
     # Replay preserves auto-selected BOM policy and blob results.
     replayed = replay_evidence(utf16_raw, ev_utf16.facts.settings)
     assert replayed.facts.settings.decoding_policy == "auto"
-    assert replayed.facts.settings.bom_length == 2
+    assert replayed.facts.settings.encoding in ("utf-16-le", "utf-16-be")
+    assert replayed.facts.gaps[0].kind == "bom"
     res_replayed = check_section_agreement(
         replayed, 1, supplied_present(old), supplied_present(new)
     )
@@ -653,19 +654,13 @@ def test_binary_gitlink_undecodable_transport_and_encoding_boundaries():
     assert res_unterm.old_blob.status == "match"
     assert res_unterm.new_blob.status == "match"
 
-    # Explicit UTF-8 undecodable hunk payload -> undecodable_hunk_payload, blobs still run.
+    # Invalid UTF-8 bytes fail decoding cleanly before agreement runs.
     bad_utf8 = (
         f"diff --git a/b.txt b/b.txt\nindex {old_sha1}..{new_sha1} 100644\n"
         f"--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-"
     ).encode() + b"\xff\n+new\n"
-    ev_bad_utf8 = _extract(bad_utf8, encoding="utf-8", git_object_format="sha1")
-    res_bad_utf8 = check_section_agreement(
-        ev_bad_utf8, 1, supplied_present(old), supplied_present(new)
-    )
-    assert res_bad_utf8.transformation.status == "insufficient_evidence"
-    assert res_bad_utf8.transformation.reason == "undecodable_hunk_payload"
-    assert res_bad_utf8.old_blob.status == "match"
-    assert res_bad_utf8.new_blob.status == "match"
+    with pytest.raises(ValueError, match="Cannot decode patch"):
+        _extract(bad_utf8, encoding="utf-8", git_object_format="sha1")
 
 
 def test_git_label_algorithms_ambiguity_and_platform_missing_digest(monkeypatch):
@@ -900,57 +895,44 @@ def test_missing_edit_evidence_never_succeeds_and_helpers():
     )
 
 
-def test_saved_replay_preserves_auto_policy_without_chardet_and_fails_before_sources(
+def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
     tmp_path, monkeypatch
 ):
     import json
 
-    from src import comparison as comparison_mod
     from src import lookup as lookup_mod
     from src.cli import _encode_response
-    from src.index import publish_evidence, read_saved_evidence
+    from src.index import publish, read_saved
     from src.lookup import (
         Provenance,
-        lookup_evidence_agreement,
+        lookup_agreement,
         normalize_selection,
         read_evidence,
     )
 
-    sjis_old = ("日本語のテキストファイルの内容を変更しました\n" * 8).encode(
-        "shift_jis"
-    )
-    sjis_new = ("新しい日本語のテキストファイルの内容です\n" * 8).encode("shift_jis")
-    sjis_raw = (
-        f"diff --git a/名前.txt b/名前.txt\n"
-        f"index {_blob_id(sjis_old)}..{_blob_id(sjis_new)} 100644\n"
-        f"--- a/名前.txt\n+++ b/名前.txt\n"
-        f"@@ -1,8 +1,8 @@\n"
-        + "-日本語のテキストファイルの内容を変更しました\n" * 8
-        + "+新しい日本語のテキストファイルの内容です\n" * 8
-    ).encode("shift_jis")
+    old_bytes = b"old content\n"
+    new_bytes = b"new content\n"
+    utf16_raw = (
+        f"diff --git a/café.txt b/café.txt\n"
+        f"index {_blob_id(old_bytes)}..{_blob_id(new_bytes)} 100644\n"
+        f"--- a/café.txt\n+++ b/café.txt\n"
+        f"@@ -1 +1 @@\n-old content\n+new content\n"
+    ).encode("utf-16")
 
-    patch_path = tmp_path / "sjis.diff"
-    saved_path = tmp_path / "sjis.json"
+    patch_path = tmp_path / "utf16.diff"
+    saved_path = tmp_path / "utf16.json"
     old_path = tmp_path / "old.bin"
     new_path = tmp_path / "new.bin"
-    patch_path.write_bytes(sjis_raw)
-    old_path.write_bytes(sjis_old)
-    new_path.write_bytes(sjis_new)
+    patch_path.write_bytes(utf16_raw)
+    old_path.write_bytes(old_bytes)
+    new_path.write_bytes(new_bytes)
 
     initial = read_evidence(str(patch_path), "auto", "git", "sha1", Provenance())
-    receipt = publish_evidence(initial.comparison, str(saved_path))
+    receipt = publish(initial.comparison, str(saved_path))
     snap_id = receipt["snapshot_id"]
 
-    # Saved replay must never re-invoke chardet.detect.
-    def forbid_detect(*args, **kwargs):
-        pytest.fail("Saved replay must not rerun chardet")
-
-    monkeypatch.setattr(comparison_mod.chardet, "detect", forbid_detect)
-
-    reopened = read_saved_evidence(
-        str(saved_path), snap_id, str(patch_path), require_body=True
-    )
-    out = lookup_evidence_agreement(
+    reopened = read_saved(str(saved_path), snap_id, str(patch_path), require_body=True)
+    out = lookup_agreement(
         reopened,
         normalize_selection(False, [], [1], agreement_projection=True),
         old_file=str(old_path),
@@ -964,6 +946,7 @@ def test_saved_replay_preserves_auto_policy_without_chardet_and_fails_before_sou
     )
     payload = json.loads(out)["result"]
     assert payload["settings"]["decoding_policy"] == "auto"
+    assert payload["settings"]["encoding"] in ("utf-16-le", "utf-16-be")
     assert payload["transformation"] == {
         "status": "insufficient_evidence",
         "reason": "unproven_source_encoding",
@@ -977,7 +960,7 @@ def test_saved_replay_preserves_auto_policy_without_chardet_and_fails_before_sou
 
     monkeypatch.setattr(lookup_mod, "read_supplied_side", forbid_source_read)
     with pytest.raises(ValueError, match="Unknown section ID"):
-        lookup_evidence_agreement(
+        lookup_agreement(
             reopened,
             normalize_selection(False, [], [99], agreement_projection=True),
             old_file=str(old_path),
@@ -990,7 +973,7 @@ def test_saved_replay_preserves_auto_policy_without_chardet_and_fails_before_sou
             expected_id=snap_id,
         )
     with pytest.raises(ValueError, match="Expected snapshot ID"):
-        lookup_evidence_agreement(
+        lookup_agreement(
             reopened,
             normalize_selection(False, [], [1], agreement_projection=True),
             old_file=str(old_path),

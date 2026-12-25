@@ -6,16 +6,17 @@ import stat
 from dataclasses import dataclass
 from typing import Literal
 
-from .comparison import ComparisonEvidence, GitLabel, HunkEvidence, SectionEvidence
+from .comparison import (
+    ComparisonEvidence,
+    GitLabel,
+    HunkEvidence,
+    SectionEvidence,
+    is_known_empty_file,
+)
 
 SideStatus = Literal["present", "absent", "unavailable"]
 TransformationStatus = Literal["agreement", "mismatch", "insufficient_evidence"]
 BlobStatus = Literal["match", "mismatch", "unavailable"]
-
-_EMPTY_BLOBS = {
-    "sha1": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-    "sha256": "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813",
-}
 
 
 @dataclass(frozen=True)
@@ -204,24 +205,6 @@ def _split_lf_lines(content: bytes) -> list[bytes]:
     return lines
 
 
-def _is_known_empty(section: SectionEvidence) -> bool:
-    added = section.change_kind == "add"
-    absent, present = (
-        (section.old_label, section.new_label)
-        if added
-        else (section.new_label, section.old_label)
-    )
-    return (
-        absent is not None
-        and present is not None
-        and absent.status == "absent"
-        and present.status == "full"
-        and present.algorithm is not None
-        and present.algorithm == absent.algorithm
-        and present.raw.lower() == _EMPTY_BLOBS[present.algorithm]
-    )
-
-
 def _check_presence_contradiction(
     section: SectionEvidence, old: SuppliedSide, new: SuppliedSide
 ) -> TransformationResult | None:
@@ -379,7 +362,7 @@ def _check_transformation(
 
     if section.reason is not None:
         return TransformationResult("insufficient_evidence", section.reason)
-    if section.text_status != "available" or section.edits is None:
+    if section.coordinate_status != "available" or section.edits is None:
         return TransformationResult("insufficient_evidence", "missing_edit_evidence")
 
     if section_hunks:
@@ -392,9 +375,11 @@ def _check_transformation(
                     )
     elif (
         section.edits
-        or section.change_kind == "modify"
-        or section.change_kind in ("add", "delete")
-        and not _is_known_empty(section)
+        or section.kind == "modify"
+        or section.kind in ("add", "delete")
+        and not is_known_empty_file(
+            section.old_label, section.new_label, section.kind == "add"
+        )
     ):
         return TransformationResult("insufficient_evidence", "missing_edit_evidence")
 
@@ -406,15 +391,15 @@ def _check_transformation(
         return TransformationResult("insufficient_evidence", "new_side_unavailable")
 
     if not section_hunks:
-        if section.change_kind == "add":
+        if section.kind == "add":
             if new.content != b"":
                 return TransformationResult("mismatch", "expected_empty_new_file")
             return TransformationResult("agreement", None)
-        if section.change_kind == "delete":
+        if section.kind == "delete":
             if old.content != b"":
                 return TransformationResult("mismatch", "expected_empty_old_file")
             return TransformationResult("agreement", None)
-        if section.change_kind in ("rename", "copy", "mode"):
+        if section.kind in ("rename", "copy", "mode"):
             if old.content != new.content:
                 return TransformationResult("mismatch", "unchanged_content_mismatch")
             return TransformationResult("agreement", None)

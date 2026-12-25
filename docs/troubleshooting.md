@@ -22,7 +22,7 @@ See [empty results](design.md#empty-results) for the response from each tool.
 
 - For the MCP server, pass an absolute path to the patch. Check that the server can read it.
 - For the CLI, check the working directory if you used a relative path.
-- For a file *inside* the patch, copy the name from the chunk list or inventory. Exact lookup treats case and wildcard characters literally.
+- For a file *inside* the patch, copy the name from the chunk list or inventory. Exact lookup treats case and wildcard characters literally. For standard Git patches (`a/` and `b/` prefixes), pass `--paths git` to `cli lookup` or `cli index` so `--path` matches resolved repository names.
 
 ## Incomplete output
 
@@ -38,19 +38,21 @@ See [empty results](design.md#empty-results) for the response from each tool.
 
 A header without a body can mean an empty file, an incomplete patch or an omitted deletion.
 For an addition or deletion, diffchunk needs full Git object IDs to confirm that the file was empty.
+For SHA-1 repositories (40-digit object IDs), also pass `--git-object-format sha1` to `cli index` or `cli lookup --patch` (SHA-256 64-digit IDs classify automatically).
 Otherwise the section stays in the inventory with reason `unconfirmed_empty_file`.
 
-Regenerate the patch with full IDs. Avoid `-D` (`--irreversible-delete`), which drops deletion bodies.
+Regenerate the patch with full IDs and declare the Git object format on SHA-1 repositories. Avoid `-D` (`--irreversible-delete`), which drops deletion bodies.
 
 ```sh
-# Write a fresh patch with complete object IDs
+# Write a fresh patch with complete object IDs and index it for a SHA-1 repository
 git diff --full-index --output=complete.diff main...HEAD
+diffchunk-mcp cli index --patch complete.diff --out comparison.json --paths git --git-object-format sha1
 ```
 
 ## Lookup rejects a patch
 
 Lookup checks section boundaries, file names and line counts before reporting coordinates.
-Regenerate a malformed or incomplete patch. If encoding detection fails, pass the known encoding with `--encoding` on a direct lookup or when saving the comparison.
+Regenerate a malformed or incomplete patch. Exact comparisons accept UTF-8, UTF-16, UTF-32, ASCII and ISO-8859-1 (default `auto` detects UTF-32/UTF-16 BOMs or strict UTF-8); pass `--encoding` when opening a non-UTF-8 file without a BOM.
 
 ## Saved comparison errors
 

@@ -1,4 +1,4 @@
-"""Comparison identity, exact selection and bounded delivery."""
+"""Comparison identity, exact selection, bounded delivery, and source checks."""
 
 import base64
 import hashlib
@@ -13,21 +13,15 @@ from typing import Any
 from .agreement import check_section_agreement, read_supplied_side
 from .comparison import (
     ComparisonEvidence,
-    ComparisonFacts,
     EvidenceFacts,
     GitObjectFormat,
     PathSemantics,
     SectionEvidence,
-    SectionFacts,
-    extract_comparison,
     extract_evidence,
 )
 
-IDENTITY_VERSION = 1
-CURSOR_VERSION = 1
-EVIDENCE_VERSION = 1
-EVIDENCE_IDENTITY_VERSION = 2
-EVIDENCE_CURSOR_VERSION = 2
+IDENTITY_VERSION = 2
+CURSOR_VERSION = 2
 
 
 def canonical_json(value: Any) -> bytes:
@@ -99,26 +93,6 @@ def parse_provenance(
 
 
 @dataclass(frozen=True)
-class Comparison:
-    facts: ComparisonFacts
-    provenance: Provenance
-
-    @property
-    def snapshot_id(self) -> str:
-        return _digest(
-            {
-                "identity_version": IDENTITY_VERSION,
-                "facts": asdict(self.facts),
-                "provenance": asdict(self.provenance),
-            }
-        )
-
-
-def read_comparison(path: str, encoding: str, provenance: Provenance) -> Comparison:
-    return Comparison(extract_comparison(read_local_bytes(path), encoding), provenance)
-
-
-@dataclass(frozen=True)
 class EvidenceComparison:
     facts: EvidenceFacts
     provenance: Provenance
@@ -128,7 +102,7 @@ class EvidenceComparison:
         return _digest(
             {
                 "domain": "diffchunk-evidence",
-                "identity_version": EVIDENCE_IDENTITY_VERSION,
+                "identity_version": IDENTITY_VERSION,
                 "facts": asdict(self.facts),
                 "provenance": asdict(self.provenance),
             }
@@ -214,10 +188,8 @@ def normalize_selection(
     return Selection(inventory, tuple(dict.fromkeys(paths)), unique_ids)
 
 
-def _encode_cursor(
-    binding: str, position: int, *, version: int = CURSOR_VERSION
-) -> str:
-    data = canonical_json([version, binding, position])
+def _encode_cursor(binding: str, position: Any) -> str:
+    data = canonical_json([CURSOR_VERSION, binding, position])
     return (
         base64.urlsafe_b64encode(data).decode("ascii")
         + "."
@@ -225,9 +197,7 @@ def _encode_cursor(
     )
 
 
-def _decode_cursor(
-    token: str, binding: str, length: int, *, version: int = CURSOR_VERSION
-) -> int:
+def _decode_cursor_payload(token: str, binding: str) -> Any:
     try:
         encoded, checksum = token.split(".")
         data = base64.b64decode(encoded, altchars=b"-_", validate=True)
@@ -238,16 +208,52 @@ def _decode_cursor(
             not isinstance(cursor, list)
             or len(cursor) != 3
             or type(cursor[0]) is not int
-            or cursor[0] != version
+            or cursor[0] != CURSOR_VERSION
             or cursor[1] != binding
-            or type(cursor[2]) is not int
-            or not 0 < cursor[2] < length
-            or token != _encode_cursor(binding, cursor[2], version=version)
+            or token != _encode_cursor(binding, cursor[2])
         ):
             raise ValueError
         return cursor[2]
     except (ValueError, RecursionError, UnicodeError):
         raise ValueError("Invalid continuation for this comparison and query") from None
+
+
+def _decode_unit_cursor(token: str, binding: str, length: int) -> int:
+    position = _decode_cursor_payload(token, binding)
+    if type(position) is not int or not 0 < position < length:
+        raise ValueError("Invalid continuation for this comparison and query")
+    return position
+
+
+def _decode_bytes_cursor(
+    token: str,
+    binding: str,
+    items: list[tuple[str, int]],
+    sections: tuple[SectionEvidence, ...],
+) -> tuple[int, int]:
+    position = _decode_cursor_payload(token, binding)
+    if (
+        not isinstance(position, list)
+        or len(position) != 2
+        or type(position[0]) is not int
+        or type(position[1]) is not int
+    ):
+        raise ValueError("Invalid continuation for this comparison and query")
+    item_index, byte_offset = position
+    if (
+        not 0 <= item_index < len(items)
+        or (item_index == 0 and byte_offset == 0)
+        or byte_offset < 0
+    ):
+        raise ValueError("Invalid continuation for this comparison and query")
+    kind, sub_index = items[item_index]
+    if kind == "section":
+        section = sections[sub_index]
+        if byte_offset >= section.span.end - section.span.start:
+            raise ValueError("Invalid continuation for this comparison and query")
+    elif byte_offset != 0:
+        raise ValueError("Invalid continuation for this comparison and query")
+    return item_index, byte_offset
 
 
 def _paginate_units(
@@ -296,168 +302,14 @@ def _paginate_units(
     )
 
 
-def _section_metadata(section: SectionFacts) -> dict[str, Any]:
-    return {
-        "id": section.id,
-        "kind": section.kind,
-        "old_path": section.old_path,
-        "new_path": section.new_path,
-        "old_mode": section.old_mode,
-        "new_mode": section.new_mode,
-        "binary": section.binary,
-        "coordinate_status": section.coordinate_status,
-        "reason": section.reason,
-    }
-
-
-def lookup(
-    comparison: Comparison,
-    selection: Selection,
-    *,
-    response_version: int,
-    text: bool,
-    max_bytes: int,
-    continuation: str | None,
-    encode_response: Callable[[dict[str, Any]], bytes],
-    patch_verified: bool = True,
-    expected_id: str | None = None,
-) -> bytes:
-    """Deliver a page of complete records, edit blocks and request outcomes."""
-    if type(max_bytes) is not int or max_bytes < 1:
-        raise ValueError("max_bytes must be a positive integer")
-
-    facts = comparison.facts
-    snapshot_id = comparison.snapshot_id
-    paths = set(selection.paths)
-    ids = set(selection.section_ids)
-    found_paths: set[str] = set()
-    found_ids: set[int] = set()
-    selected = []
-    omissions = []
-    for section in facts.sections:
-        names = {
-            name for name in (section.old_path, section.new_path) if name is not None
-        }
-        if selection.inventory or section.id in ids or names & paths:
-            selected.append(section)
-            found_paths.update(names & paths)
-            found_ids.add(section.id)
-        if section.kind == "unsupported":
-            omissions.append({"section_id": section.id, "reason": section.reason})
-    missing_paths = [path for path in selection.paths if path not in found_paths]
-    missing_ids = [id_ for id_ in selection.section_ids if id_ not in found_ids]
-
-    # Each position represents an indivisible output item. Detail records with
-    # edits occupy one position per block, with metadata repeated on resumption.
-    units: list[tuple[str, int, int]] = []
-    for index, section in enumerate(selected):
-        count = 1 if selection.inventory or not section.edits else len(section.edits)
-        units.extend(("section", index, offset) for offset in range(count))
-    units.extend(("missing_path", index, 0) for index in range(len(missing_paths)))
-    units.extend(("missing_section_id", index, 0) for index in range(len(missing_ids)))
-    units.extend(("omission", index, 0) for index in range(len(omissions)))
-
-    binding = _digest(
-        {
-            "snapshot_id": snapshot_id,
-            "response_version": response_version,
-            "selection": asdict(selection),
-            "text": text,
-            "max_bytes": max_bytes,
-            "patch_verified": patch_verified,
-            "expected_id": expected_id,
-        }
-    )
-    start = (
-        0 if continuation is None else _decode_cursor(continuation, binding, len(units))
-    )
-    common = {
-        "snapshot_id": snapshot_id,
-        "patch_sha256": facts.patch_sha256,
-        "patch_verified": patch_verified,
-        "parser_compatibility": facts.parser_compatibility,
-        "provenance": asdict(comparison.provenance),
-        "settings": asdict(facts.settings),
-        "projection": "inventory" if selection.inventory else "detail",
-        "scope": {
-            "sections": len(facts.sections),
-            "omissions": facts.omissions,
-            "complete": facts.omissions == 0,
-        },
-        "totals": {
-            "matched_sections": len(selected),
-            "requested_paths": len(selection.paths),
-            "requested_section_ids": len(selection.section_ids),
-            "missing_paths": len(missing_paths),
-            "missing_section_ids": len(missing_ids),
-        },
-    }
-
-    def render(end: int) -> bytes:
-        sections: list[dict[str, Any]] = []
-        page_missing_paths: list[str] = []
-        page_missing_ids: list[int] = []
-        page_omissions: list[dict[str, Any]] = []
-        for kind, index, offset in units[start:end]:
-            if kind == "missing_path":
-                page_missing_paths.append(missing_paths[index])
-            elif kind == "missing_section_id":
-                page_missing_ids.append(missing_ids[index])
-            elif kind == "omission":
-                page_omissions.append(omissions[index])
-            else:
-                section = selected[index]
-                if not sections or sections[-1]["id"] != section.id:
-                    record = _section_metadata(section)
-                    if not selection.inventory:
-                        record.update(
-                            edits=None if section.edits is None else [],
-                            edit_offset=offset,
-                            section_final=not section.edits,
-                        )
-                    sections.append(record)
-                if not selection.inventory and section.edits:
-                    sections[-1]["edits"].append(asdict(section.edits[offset]))
-                    sections[-1]["section_final"] = offset + 1 == len(section.edits)
-        complete = end == len(units)
-        return encode_response(
-            {
-                **common,
-                "sections": sections,
-                "missing_paths": page_missing_paths,
-                "missing_section_ids": page_missing_ids,
-                "omissions": page_omissions,
-                "delivery_complete": complete,
-                "continuation": None if complete else _encode_cursor(binding, end),
-            }
-        )
-
-    return _paginate_units(
-        start,
-        len(units),
-        max_bytes,
-        lambda pos: len(_encode_cursor(binding, pos)),
-        render,
-    )
-
-
 def evidence_scope(facts: EvidenceFacts) -> dict[str, Any]:
-    excluded_gaps = sum(gap.kind != "unassigned" for gap in facts.gaps)
-    unassigned_gaps = len(facts.gaps) - excluded_gaps
-    unresolved_sides = sum(
-        side.status == "unresolved"
-        for section in facts.sections
-        for side in (section.old, section.new)
-    )
+    unassigned = facts.unassigned_gaps
     return {
         "sections": len(facts.sections),
         "omissions": facts.omissions,
-        "unresolved_sides": unresolved_sides,
-        "excluded_gaps": excluded_gaps,
-        "unassigned_gaps": unassigned_gaps,
-        "extraction_complete": facts.extraction_complete,
-        "paths_complete": facts.paths_complete,
-        "bytes_complete": facts.bytes_complete,
+        "unresolved_sides": facts.unresolved_sides,
+        "excluded_gaps": len(facts.gaps) - unassigned,
+        "unassigned_gaps": unassigned,
         "complete": facts.complete,
     }
 
@@ -499,7 +351,7 @@ def select_evidence(facts: EvidenceFacts, selection: Selection) -> EvidenceSelec
         if selection.inventory or section.id in ids or matched_here:
             selected.append(section)
             found_ids.add(section.id)
-        if section.kind == "unsupported":
+        if section.unsupported:
             omissions.append({"section_id": section.id, "reason": section.reason})
 
     missing_paths: list[str] = []
@@ -526,14 +378,13 @@ def select_evidence(facts: EvidenceFacts, selection: Selection) -> EvidenceSelec
     )
 
 
-def evidence_query_binding(
+def _query_binding(
     comparison: EvidenceComparison,
     selection: Selection,
     *,
     operation: str,
     projection: str,
     response_version: int,
-    evidence_version: int,
     text: bool,
     max_bytes: int,
     patch_verified: bool,
@@ -541,11 +392,10 @@ def evidence_query_binding(
 ) -> str:
     return _digest(
         {
-            "binding_version": EVIDENCE_CURSOR_VERSION,
+            "binding_version": CURSOR_VERSION,
             "operation": operation,
             "projection": projection,
             "response_version": response_version,
-            "evidence_version": evidence_version,
             "parser_compatibility": comparison.facts.parser_compatibility,
             "snapshot_id": comparison.snapshot_id,
             "settings": asdict(comparison.facts.settings),
@@ -558,13 +408,53 @@ def evidence_query_binding(
     )
 
 
-def _evidence_section_metadata(section: SectionEvidence) -> dict[str, Any]:
+def _response_envelope(verified: VerifiedEvidence, projection: str) -> dict[str, Any]:
+    comparison = verified.comparison
+    facts = comparison.facts
+    return {
+        "snapshot_id": comparison.snapshot_id,
+        "patch_sha256": facts.patch_sha256,
+        "patch_length": facts.patch_length,
+        "patch_verified": verified.patch_verified,
+        "parser_compatibility": facts.parser_compatibility,
+        "provenance": asdict(comparison.provenance),
+        "settings": asdict(facts.settings),
+        "projection": projection,
+    }
+
+
+def _require_verified_body(
+    verified: VerifiedEvidence, expected_id: str | None, operation_label: str
+) -> tuple[bytes, ComparisonEvidence]:
+    comparison = verified.comparison
+    facts = comparison.facts
+    if expected_id is None or expected_id != comparison.snapshot_id:
+        raise ValueError("Expected snapshot ID does not match comparison")
+    if (
+        not verified.patch_verified
+        or verified.patch_bytes is None
+        or verified.evidence is None
+    ):
+        raise ValueError(
+            f"Verified original patch bytes are required for {operation_label}"
+        )
+    patch_bytes = verified.patch_bytes
+    if (
+        verified.evidence.data is not patch_bytes
+        and verified.evidence.data != patch_bytes
+    ):
+        raise ValueError("Verified patch buffer does not match extracted evidence")
+    if verified.evidence.facts != facts or len(patch_bytes) != facts.patch_length:
+        raise ValueError("Replayed patch facts do not match comparison")
+    return patch_bytes, verified.evidence
+
+
+def _section_metadata(section: SectionEvidence) -> dict[str, Any]:
     return {
         "id": section.id,
         "span": asdict(section.span),
         "sha256": section.sha256,
         "kind": section.kind,
-        "change_kind": section.change_kind,
         "old": asdict(section.old),
         "new": asdict(section.new),
         "old_mode": section.old_mode,
@@ -577,12 +467,11 @@ def _evidence_section_metadata(section: SectionEvidence) -> dict[str, Any]:
         if section.new_label is not None
         else None,
         "coordinate_status": section.coordinate_status,
-        "text_status": section.text_status,
         "reason": section.reason,
     }
 
 
-def lookup_evidence(
+def lookup(
     verified: VerifiedEvidence,
     selection: Selection,
     *,
@@ -594,13 +483,12 @@ def lookup_evidence(
     encode_response: Callable[[dict[str, Any]], bytes],
     expected_id: str | None = None,
 ) -> bytes:
-    """Deliver a paged version-2 evidence inventory or detail response."""
+    """Deliver a paged inventory or detail comparison response."""
     if type(max_bytes) is not int or max_bytes < 1:
         raise ValueError("max_bytes must be a positive integer")
 
     comparison = verified.comparison
     facts = comparison.facts
-    snapshot_id = comparison.snapshot_id
     projection = "inventory" if selection.inventory else "detail"
     chosen = select_evidence(facts, selection)
     gaps = [asdict(gap) for gap in facts.gaps]
@@ -622,13 +510,12 @@ def lookup_evidence(
     units.extend(("omission", index, 0) for index in range(len(chosen.omissions)))
     units.extend(("gap", index, 0) for index in range(len(gaps)))
 
-    binding = evidence_query_binding(
+    binding = _query_binding(
         comparison,
         selection,
         operation=operation,
         projection=projection,
         response_version=response_version,
-        evidence_version=EVIDENCE_VERSION,
         text=text,
         max_bytes=max_bytes,
         patch_verified=verified.patch_verified,
@@ -637,20 +524,10 @@ def lookup_evidence(
     start = (
         0
         if continuation is None
-        else _decode_cursor(
-            continuation, binding, len(units), version=EVIDENCE_CURSOR_VERSION
-        )
+        else _decode_unit_cursor(continuation, binding, len(units))
     )
     common = {
-        "evidence_version": EVIDENCE_VERSION,
-        "snapshot_id": snapshot_id,
-        "patch_sha256": facts.patch_sha256,
-        "patch_length": facts.patch_length,
-        "patch_verified": verified.patch_verified,
-        "parser_compatibility": facts.parser_compatibility,
-        "provenance": asdict(comparison.provenance),
-        "settings": asdict(facts.settings),
-        "projection": projection,
+        **_response_envelope(verified, projection),
         "scope": evidence_scope(facts),
         "totals": {
             "matched_sections": len(chosen.sections),
@@ -683,7 +560,7 @@ def lookup_evidence(
             else:
                 section = chosen.sections[index]
                 if not sections or sections[-1]["id"] != section.id:
-                    record = _evidence_section_metadata(section)
+                    record = _section_metadata(section)
                     if not selection.inventory:
                         record.update(
                             edits=None if section.edits is None else [],
@@ -705,9 +582,7 @@ def lookup_evidence(
                 "omissions": page_omissions,
                 "gaps": page_gaps,
                 "delivery_complete": complete,
-                "continuation": None
-                if complete
-                else _encode_cursor(binding, end, version=EVIDENCE_CURSOR_VERSION),
+                "continuation": None if complete else _encode_cursor(binding, end),
             }
         )
 
@@ -715,66 +590,12 @@ def lookup_evidence(
         start,
         len(units),
         max_bytes,
-        lambda pos: len(_encode_cursor(binding, pos, version=EVIDENCE_CURSOR_VERSION)),
+        lambda pos: len(_encode_cursor(binding, pos)),
         render,
     )
 
 
-def _encode_bytes_cursor(binding: str, item_index: int, byte_offset: int) -> str:
-    data = canonical_json([EVIDENCE_CURSOR_VERSION, binding, [item_index, byte_offset]])
-    return (
-        base64.urlsafe_b64encode(data).decode("ascii")
-        + "."
-        + hashlib.sha256(data).hexdigest()
-    )
-
-
-def _decode_bytes_cursor(
-    token: str,
-    binding: str,
-    items: list[tuple[str, int]],
-    sections: tuple[SectionEvidence, ...],
-) -> tuple[int, int]:
-    try:
-        encoded, checksum = token.split(".")
-        data = base64.b64decode(encoded, altchars=b"-_", validate=True)
-        if checksum != hashlib.sha256(data).hexdigest():
-            raise ValueError
-        cursor = strict_json(data)
-        if (
-            not isinstance(cursor, list)
-            or len(cursor) != 3
-            or type(cursor[0]) is not int
-            or cursor[0] != EVIDENCE_CURSOR_VERSION
-            or cursor[1] != binding
-            or not isinstance(cursor[2], list)
-            or len(cursor[2]) != 2
-            or type(cursor[2][0]) is not int
-            or type(cursor[2][1]) is not int
-        ):
-            raise ValueError
-        item_index, byte_offset = cursor[2]
-        if (
-            not 0 <= item_index < len(items)
-            or (item_index == 0 and byte_offset == 0)
-            or byte_offset < 0
-        ):
-            raise ValueError
-        kind, sub_index = items[item_index]
-        if kind == "section":
-            section = sections[sub_index]
-            if byte_offset >= section.span.end - section.span.start:
-                raise ValueError
-        elif byte_offset != 0:
-            raise ValueError
-        if token != _encode_bytes_cursor(binding, item_index, byte_offset):
-            raise ValueError
-        return item_index, byte_offset
-    except (ValueError, RecursionError, UnicodeError):
-        raise ValueError("Invalid continuation for this comparison and query") from None
-
-
-def lookup_evidence_bytes(
+def lookup_bytes(
     verified: VerifiedEvidence,
     selection: Selection,
     *,
@@ -794,28 +615,9 @@ def lookup_evidence_bytes(
             "--bytes requires one or more --section-id values and cannot be combined with --inventory or --path"
         )
 
+    patch_bytes, _ = _require_verified_body(verified, expected_id, "bytes projection")
     comparison = verified.comparison
     facts = comparison.facts
-    snapshot_id = comparison.snapshot_id
-    if expected_id is None or expected_id != snapshot_id:
-        raise ValueError("Expected snapshot ID does not match comparison")
-    if (
-        not verified.patch_verified
-        or verified.patch_bytes is None
-        or verified.evidence is None
-    ):
-        raise ValueError(
-            "Verified original patch bytes are required for bytes projection"
-        )
-    patch_bytes = verified.patch_bytes
-    if (
-        verified.evidence.data is not patch_bytes
-        and verified.evidence.data != patch_bytes
-    ):
-        raise ValueError("Verified patch buffer does not match extracted evidence")
-    if verified.evidence.facts != facts or len(patch_bytes) != facts.patch_length:
-        raise ValueError("Replayed patch facts do not match comparison")
-
     chosen = select_evidence(facts, selection)
     gaps = [asdict(gap) for gap in facts.gaps]
     items: list[tuple[str, int]] = [
@@ -828,13 +630,12 @@ def lookup_evidence_bytes(
     items.extend(("omission", index) for index in range(len(chosen.omissions)))
     items.extend(("gap", index) for index in range(len(gaps)))
 
-    binding = evidence_query_binding(
+    binding = _query_binding(
         comparison,
         selection,
         operation=operation,
         projection="bytes",
         response_version=response_version,
-        evidence_version=EVIDENCE_VERSION,
         text=text,
         max_bytes=max_bytes,
         patch_verified=verified.patch_verified,
@@ -846,15 +647,7 @@ def lookup_evidence_bytes(
         else _decode_bytes_cursor(continuation, binding, items, chosen.sections)
     )
     common = {
-        "evidence_version": EVIDENCE_VERSION,
-        "snapshot_id": snapshot_id,
-        "patch_sha256": facts.patch_sha256,
-        "patch_length": facts.patch_length,
-        "patch_verified": verified.patch_verified,
-        "parser_compatibility": facts.parser_compatibility,
-        "provenance": asdict(comparison.provenance),
-        "settings": asdict(facts.settings),
-        "projection": "bytes",
+        **_response_envelope(verified, "bytes"),
         "scope": evidence_scope(facts),
         "totals": {
             "matched_sections": len(chosen.sections),
@@ -879,7 +672,6 @@ def lookup_evidence_bytes(
             "sha256": section.sha256,
             "kind": section.kind,
             "coordinate_status": section.coordinate_status,
-            "text_status": section.text_status,
             "reason": section.reason,
             "byte_offset": byte_offset,
             "byte_length": byte_length,
@@ -922,7 +714,7 @@ def lookup_evidence_bytes(
                 "delivery_complete": complete,
                 "continuation": None
                 if complete
-                else _encode_bytes_cursor(binding, end_item, end_offset),
+                else _encode_cursor(binding, [end_item, end_offset]),
             }
         )
 
@@ -958,7 +750,7 @@ def lookup_evidence_bytes(
                 continue
             if max_whole_end == len(items) and high < len(items):
                 remaining_items = len(items) - high
-                cursor_len = len(_encode_bytes_cursor(binding, high, 0))
+                cursor_len = len(_encode_cursor(binding, [high, 0]))
                 if len(candidate) + remaining_items <= max_bytes + cursor_len:
                     final = render(len(items), 0)
                     if len(final) <= max_bytes:
@@ -1008,7 +800,7 @@ def lookup_evidence_bytes(
     )
 
 
-def lookup_evidence_agreement(
+def lookup_agreement(
     verified: VerifiedEvidence,
     selection: Selection,
     *,
@@ -1033,28 +825,8 @@ def lookup_evidence_agreement(
     if (old_file is not None and old_absent) or (new_file is not None and new_absent):
         raise ValueError("Cannot combine a source file with absence on the same side")
 
-    comparison = verified.comparison
-    facts = comparison.facts
-    snapshot_id = comparison.snapshot_id
-    if expected_id is None or expected_id != snapshot_id:
-        raise ValueError("Expected snapshot ID does not match comparison")
-    if (
-        not verified.patch_verified
-        or verified.patch_bytes is None
-        or verified.evidence is None
-    ):
-        raise ValueError(
-            "Verified original patch bytes are required for source agreement"
-        )
-    patch_bytes = verified.patch_bytes
-    if (
-        verified.evidence.data is not patch_bytes
-        and verified.evidence.data != patch_bytes
-    ):
-        raise ValueError("Verified patch buffer does not match extracted evidence")
-    if verified.evidence.facts != facts or len(patch_bytes) != facts.patch_length:
-        raise ValueError("Replayed patch facts do not match comparison")
-
+    _, evidence = _require_verified_body(verified, expected_id, "source agreement")
+    facts = verified.comparison.facts
     section_id = selection.section_ids[0]
     if not 1 <= section_id <= len(facts.sections):
         raise ValueError(f"Unknown section ID: {section_id}")
@@ -1062,22 +834,12 @@ def lookup_evidence_agreement(
 
     old_side = read_supplied_side(old_file, old_absent)
     new_side = read_supplied_side(new_file, new_absent)
-    agreement = check_section_agreement(
-        verified.evidence, section_id, old_side, new_side
-    )
+    agreement = check_section_agreement(evidence, section_id, old_side, new_side)
 
     output = encode_response(
         {
-            "evidence_version": EVIDENCE_VERSION,
-            "snapshot_id": snapshot_id,
-            "patch_sha256": facts.patch_sha256,
-            "patch_length": facts.patch_length,
-            "patch_verified": verified.patch_verified,
-            "parser_compatibility": facts.parser_compatibility,
-            "provenance": asdict(comparison.provenance),
-            "settings": asdict(facts.settings),
-            "projection": "agreement",
-            "section": _evidence_section_metadata(section),
+            **_response_envelope(verified, "agreement"),
+            "section": _section_metadata(section),
             "sides": {
                 "old": asdict(agreement.old_side),
                 "new": asdict(agreement.new_side),

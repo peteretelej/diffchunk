@@ -3,7 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from src.comparison import EditBlock, LineRange, extract_comparison
+from src.comparison import (
+    ByteRange,
+    EditBlock,
+    EvidenceSettings,
+    LineRange,
+    extract_evidence,
+    replay_evidence,
+)
 
 DATA = Path(__file__).parent / "test_data"
 
@@ -12,8 +19,15 @@ def patch(name, body="@@ -1 +1 @@\n-old\n+new\n"):
     return f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n{body}"
 
 
-def extract(text):
-    return extract_comparison(text.encode("utf-8"))
+def evidence(raw, **settings):
+    if isinstance(raw, str):
+        raw = raw.encode("utf-8")
+    return extract_evidence(raw, **settings)
+
+
+def extract(text, **settings):
+    settings.setdefault("paths", "git")
+    return evidence(text, **settings).facts
 
 
 def block(old_start=None, old_end=None, new_start=None, new_end=None):
@@ -35,15 +49,15 @@ def test_rename_and_repeated_literal_paths():
     )
     facts = extract(text)
     assert facts.patch_sha256 == hashlib.sha256(text.encode()).hexdigest()
-    assert facts.parser_compatibility == 1
+    assert facts.parser_compatibility == 2
     assert facts.omissions == 0
-    assert [(s.id, s.kind, s.old_path, s.new_path) for s in facts.sections] == [
+    assert [(s.id, s.kind, s.old.path, s.new.path) for s in facts.sections] == [
         (1, "rename", "old.py", "new.py"),
         (2, "modify", "new.py", "new.py"),
         (3, "modify", "New.py", "New.py"),
         (4, "modify", " [ab]* b/x ", " [ab]* b/x "),
     ]
-    assert facts.sections[0].edits == [block(11, 11, 11, 11), block(13, 13)]
+    assert facts.sections[0].edits == (block(11, 11, 11, 11), block(13, 13))
     assert facts.sections[0].old_mode == facts.sections[0].new_mode == "100644"
 
 
@@ -54,7 +68,8 @@ def test_quoted_names_and_git_show_preamble():
         '--- "a/fil\\303\\251\\t\\"\\\\"\n+++ "b/fil\\303\\251\\t\\"\\\\"\n'
         "@@ -1 +1 @@\n-a\n+b\n"
     )
-    assert facts.sections[0].old_path == facts.sections[0].new_path == 'filé\t"\\'
+    assert facts.sections[0].old.path == facts.sections[0].new.path == 'filé\t"\\'
+    assert [gap.kind for gap in facts.gaps] == ["preamble"]
 
 
 def test_plain_unified_pairs_and_timestamps():
@@ -64,16 +79,16 @@ def test_plain_unified_pairs_and_timestamps():
         "--- /dev/null\n+++ a/second\n@@ -0,0 +1 @@\n+added\n"
     )
     first, second = facts.sections
-    assert (first.old_path, first.new_path, first.edits) == (
+    assert (first.old.path, first.new.path, first.edits) == (
         "original path",
         "new path",
-        [block(2, 2, 4, 4)],
+        (block(2, 2, 4, 4),),
     )
-    assert (second.kind, second.old_path, second.new_path, second.edits) == (
+    assert (second.kind, second.old.path, second.new.path, second.edits) == (
         "add",
         None,
         "a/second",
-        [block(new_start=1, new_end=1)],
+        (block(new_start=1, new_end=1),),
     )
 
 
@@ -92,7 +107,8 @@ def test_metadata_and_unfiltered_inventory():
         + patch("package-lock.json")
         + patch("white", "@@ -1 +1 @@\n- \n+  \n")
     )
-    sections = extract(text).sections
+    facts = extract(text, git_object_format="sha1")
+    sections = facts.sections
     assert [s.kind for s in sections] == [
         "mode",
         "add",
@@ -106,43 +122,48 @@ def test_metadata_and_unfiltered_inventory():
         "modify",
         "modify",
     ]
-    assert [s.edits for s in sections[:5]] == [[]] * 5
+    assert [s.edits for s in sections[:5]] == [()] * 5
     assert (sections[0].old_mode, sections[0].new_mode) == ("100644", "100755")
-    assert (sections[1].old_path, sections[1].old_mode, sections[1].new_path) == (
+    assert (sections[1].old.path, sections[1].old_mode, sections[1].new.path) == (
         None,
         None,
         "empty",
     )
-    assert (sections[2].new_path, sections[2].new_mode, sections[2].old_path) == (
+    assert (sections[2].new.path, sections[2].new_mode, sections[2].old.path) == (
         None,
         None,
         "gone",
     )
-    assert (sections[3].old_path, sections[3].new_path) == ("orig", "target")
+    assert (sections[3].old.path, sections[3].new.path) == ("orig", "target")
     for section in sections[5:7]:
         assert section.binary and section.coordinate_status == "unavailable"
         assert section.reason == "binary" and section.edits is None
-    assert sections[7].edits == [block(new_start=1, new_end=1)]
-    assert sections[8].edits == [block(1, 1)]
-    assert sections[9].edits == sections[10].edits == [block(1, 1, 1, 1)]
-    assert extract(text).omissions == 0
+        assert not section.unsupported
+    assert sections[7].edits == (block(new_start=1, new_end=1),)
+    assert sections[8].edits == (block(1, 1),)
+    assert sections[9].edits == sections[10].edits == (block(1, 1, 1, 1),)
+    assert facts.omissions == 0 and facts.complete
 
 
 @pytest.mark.parametrize(
-    "metadata",
+    "metadata,expected_kind",
     [
-        "new file mode 100644\nindex 000..aaa\n",
-        "deleted file mode 100755\nindex aaa..000\n",
-        "new file mode 100644\n",
-        "deleted file mode 100755\n",
-        "deleted file mode 100644\nindex e69de29..0000000\n",
-        f"new file mode 100644\nindex {'0' * 40}..3be1f41f05ae639a9d8b07acdf4489c52594bbed\n",
+        ("new file mode 100644\nindex 000..aaa\n", "add"),
+        ("deleted file mode 100755\nindex aaa..000\n", "delete"),
+        ("new file mode 100644\n", "add"),
+        ("deleted file mode 100755\n", "delete"),
+        ("deleted file mode 100644\nindex e69de29..0000000\n", "delete"),
+        (
+            f"new file mode 100644\nindex {'0' * 40}..3be1f41f05ae639a9d8b07acdf4489c52594bbed\n",
+            "add",
+        ),
     ],
 )
-def test_bodyless_add_delete_needs_evidence_of_empty_file(metadata):
-    facts = extract("diff --git a/x b/x\n" + metadata)
+def test_bodyless_add_delete_needs_evidence_of_empty_file(metadata, expected_kind):
+    facts = extract("diff --git a/x b/x\n" + metadata, git_object_format="sha1")
     (record,) = facts.sections
-    assert facts.omissions == 1 and record.kind == "unsupported"
+    assert facts.omissions == 1 and record.kind == expected_kind
+    assert record.unsupported
     assert record.coordinate_status == "unavailable" and record.edits is None
     assert record.reason == "unconfirmed_empty_file"
 
@@ -154,7 +175,7 @@ def test_empty_file_in_sha256_repository():
         f"index {empty_blob}..{'0' * 64}\n"
     )
     (gone,) = facts.sections
-    assert gone.kind == "delete" and gone.edits == [] and facts.omissions == 0
+    assert gone.kind == "delete" and gone.edits == () and facts.omissions == 0
 
 
 def test_unsupported_section_between_valid_sections():
@@ -163,23 +184,25 @@ def test_unsupported_section_between_valid_sections():
         + "diff --git a/lib b/lib\nindex 111..222 160000\n--- a/lib\n+++ b/lib\n"
         "@@ -1 +1 @@\n-Subproject commit 111\n+Subproject commit 222\n" + patch("three")
     )
-    assert facts.omissions == 1
+    assert facts.omissions == 1 and not facts.complete
     one, two, three = facts.sections
     assert (one.id, three.id, one.edits, three.edits) == (
         1,
         3,
-        [block(1, 1, 1, 1)],
-        [block(1, 1, 1, 1)],
+        (block(1, 1, 1, 1),),
+        (block(1, 1, 1, 1),),
     )
-    assert (two.id, two.kind, two.old_path, two.new_path) == (
+    assert (two.id, two.kind, two.old.path, two.new.path) == (
         2,
-        "unsupported",
+        "modify",
         "lib",
         "lib",
     )
     assert two.old_mode == two.new_mode == "160000"
     assert (
-        two.coordinate_status == "unavailable" and two.reason == "unsupported_gitlink"
+        two.coordinate_status == "unavailable"
+        and two.reason == "unsupported_gitlink"
+        and two.unsupported
     )
     assert two.edits is None
 
@@ -194,42 +217,50 @@ def test_hunks_independent_of_display_budgets(tmp_path):
     mixed = patch(
         "file.txt",
         "@@ -10,5 +20,6 @@ first\n lead\n-a\n+b\n"
-        " mid\n---c\n+++d\n-e\n\\ No newline at end of file\n+f\n+more\n"
-        "@@ -40 +50 @@ second\n-g\n+h",
+        " mid\n---c\n+++d\n-e\n+f\n+more\n"
+        "@@ -40 +50 @@ second\n-g\n\\ No newline at end of file\n+h",
     )
     split_path = tmp_path / "split.diff"
     split_path.write_bytes(split.encode())
     assert DiffChunkTools().load_diff(str(split_path), max_chunk_lines=8)["chunks"] > 1
-    facts = extract_comparison(split_path.read_bytes())
-    assert (facts.sections[0].old_path, facts.sections[0].new_path) == (
+    facts = extract_evidence(split_path.read_bytes(), paths="git").facts
+    assert (facts.sections[0].old.path, facts.sections[0].new.path) == (
         "file.txt",
         "file.txt",
     )
-    assert facts.sections[0].edits == [block(new_start=1, new_end=12)]
-    expected = [block(11, 11, 21, 21), block(13, 14, 23, 25), block(40, 40, 50, 50)]
+    assert facts.sections[0].edits == (block(new_start=1, new_end=12),)
+    expected = (block(11, 11, 21, 21), block(13, 14, 23, 25), block(40, 40, 50, 50))
     path = tmp_path / "mixed.diff"
     path.write_bytes(mixed.encode())
     for budget in (80, 12000):
         tools = DiffChunkTools()
         tools.load_diff(str(path), max_chunk_lines=8, max_chunk_bytes=budget)
-        assert extract_comparison(path.read_bytes()).sections[0].edits == expected
+        assert (
+            extract_evidence(path.read_bytes(), paths="git").facts.sections[0].edits
+            == expected
+        )
     tools.load_diff(str(path), include_patterns="*.md")
     assert tools.list_chunks(str(path))["empty"]
-    assert extract_comparison(path.read_bytes()).sections[0].edits == expected
-    assert extract(patch("f", "@@ -3 +2,0 @@\n-x\n")).sections[0].edits == [block(3, 3)]
+    assert (
+        extract_evidence(path.read_bytes(), paths="git").facts.sections[0].edits
+        == expected
+    )
+    assert extract(patch("f", "@@ -3 +2,0 @@\n-x\n")).sections[0].edits == (
+        block(3, 3),
+    )
 
 
 def test_react_deletion_oracle():
-    section = extract_comparison(
-        (DATA / "react_18.0_to_18.3.diff").read_bytes()
-    ).sections[1]
-    assert (section.id, section.kind, section.old_path, section.new_path) == (
+    section = extract_evidence(
+        (DATA / "react_18.0_to_18.3.diff").read_bytes(), paths="git"
+    ).facts.sections[1]
+    assert (section.id, section.kind, section.old.path, section.new.path) == (
         2,
         "delete",
         ".github/ISSUE_TEMPLATE/react_18.md",
         None,
     )
-    assert section.edits == [block(1, 11)]
+    assert section.edits == (block(1, 11),)
 
 
 @pytest.mark.parametrize(
@@ -263,11 +294,11 @@ def test_absent_side_accepts_contiguous_hunks():
         "diff --git a/y b/y\ndeleted file mode 100644\n--- a/y\n+++ /dev/null\n"
         "@@ -1 +0,0 @@\n-x\n@@ -2 +0,0 @@\n-y\n"
     )
-    assert facts.sections[0].edits == [
+    assert facts.sections[0].edits == (
         block(new_start=1, new_end=1),
         block(new_start=2, new_end=2),
-    ]
-    assert facts.sections[1].edits == [block(1, 1), block(2, 2)]
+    )
+    assert facts.sections[1].edits == (block(1, 1), block(2, 2))
 
 
 @pytest.mark.parametrize(
@@ -305,76 +336,82 @@ def test_nonidentical_binary_and_text_copies():
     binary, text = facts.sections
     assert binary.kind == "rename" and binary.reason == "binary"
     assert binary.edits is None and binary.coordinate_status == "unavailable"
-    assert text.kind == "copy" and text.edits == [block(5, 5, 7, 7)]
+    assert text.kind == "copy" and text.edits == (block(5, 5, 7, 7),)
     assert facts.omissions == 0
 
 
 @pytest.mark.parametrize(
-    "encoding", ["utf-8", "utf-8-sig", "utf-16", "utf-32", "latin-1"]
-)
-def test_encodings_physical_lines(encoding):
-    text = patch("filé.txt", "@@ -1 +1 @@\n-old\fword\n+new\x85word")
-    raw = text.replace("\n", "\r\n").encode(encoding)
-    facts = extract_comparison(raw, encoding=encoding)
-    assert facts.sections[0].old_path == facts.sections[0].new_path == "filé.txt"
-    assert facts.sections[0].edits == [block(1, 1, 1, 1)]
-    assert facts.patch_sha256 == hashlib.sha256(raw).hexdigest()
-    if encoding != "latin-1":
-        assert extract_comparison(raw).sections == facts.sections
-
-
-def test_latin1_fixture_and_empty():
-    latin = extract_comparison(
-        (DATA / "minimal_latin1.diff").read_bytes(), encoding="latin-1"
-    )
-    assert latin.sections[0].old_path == latin.sections[0].new_path == "filé.txt"
-    assert latin.settings.encoding == "iso8859-1"
-    assert latin.settings.decoding_policy == "explicit"
-    assert extract_comparison((DATA / "minimal_bom.diff").read_bytes()).sections[
-        0
-    ].edits == [block(2, 2, 2, 2)]
-    assert extract_comparison(b"").sections == []
-    with pytest.raises(ValueError):
-        extract_comparison(b"", encoding="utf_7")
-
-
-@pytest.mark.parametrize(
-    "bad",
+    "encoding",
     [
-        "diff --git a/x b/y b/z\nold mode 100644\nnew mode 100755\n",
-        "diff --git a/x b/x\n",
-        "diff --git a/x b/x\n--- a/y\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
-        "diff --git a/x b/x\nnew file mode 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
-        "diff --cc a/x\n@@@ -1 -1 +1 @@@\n",
-        "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n+b\n",
-        patch("x", "@@ -1 +1 @@\n-a\n+b\n+extra\n"),
-        patch("x", "@@ -0,0 +0,0 @@\n"),
-        patch("x", "@@ -1 +1 @@\n unchanged\n"),
-        patch("x", "@@ -1 +1 @@\n-old\n+new\n@@ -5 +5 @@\n unchanged\n"),
-        patch("x", "@@ -0 +1 @@\n-a\n+b\n"),
-        "diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -5,0 +1 @@\n+b\n",
-        "diff --git a/x b/x\nold mode 100644\nnew mode 100755\nindex old..new 100644\n",
-        patch("x", "@@ -1 +1 @@\n-a\n+b\n--- x\n+++ y\n@@ -2 +2 @@\n-a\n+b\n"),
-        patch("x", "@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n"),
-        patch(
-            "x",
-            "@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n\\ No newline at end of file\n",
-        ),
-        patch("x", "@@ -1 +1 @@\n-a\n\\ malformed\n+b\n"),
-        'diff --git "a/bad\\377" "b/bad\\377"\nold mode 100644\nnew mode 100755\n',
+        "utf-8",
+        "utf-8-sig",
+        "utf-16",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-be",
+        "ascii",
+        "latin-1",
     ],
 )
-def test_bad_section_between_valid_sections_is_rejected(bad):
-    with pytest.raises(ValueError):
-        extract(patch("one") + bad + patch("three"))
+def test_evidence_physical_byte_coverage_and_deterministic_codecs(encoding):
+    name = "file.txt" if encoding == "ascii" else "filé.txt"
+    first = patch(name, "@@ -1 +1 @@\n-old\fword\n+new\rword\n")
+    second = patch(name, "@@ -1 +1 @@\n-x\n+y")
+    raw = (first + second).encode(encoding)
+    result = evidence(raw, encoding=encoding, paths="git")
+    first_record, second_record = result.facts.sections
+    codec = result.facts.settings.encoding
+    assert result.section_bytes(first_record) == first.encode(codec)
+    assert result.section_bytes(second_record) == second.encode(codec)
+    assert first_record.span.end == second_record.span.start
+    assert second_record.span.end == len(raw)
+    assert first_record.old.path == second_record.new.path == name
+    assert first_record.id == 1 and second_record.id == 2
+    prefix = raw[: first_record.span.start]
+    assert [
+        (gap.kind, raw[gap.span.start : gap.span.end]) for gap in result.facts.gaps
+    ] == ([("bom", prefix)] if prefix else [])
+    final = result.hunks[1][0].events[-1]
+    assert final.terminator == "none" and result.source_bytes(final) is None
+    if encoding in ("utf-8", "utf-8-sig", "utf-16", "utf-32", "ascii"):
+        automatic = evidence(raw, paths="git")
+        assert automatic.facts.sections == result.facts.sections
+        assert automatic.facts.settings.decoding_policy == "auto"
+        assert automatic.facts.settings.encoding == (
+            "utf-8" if encoding == "ascii" else codec
+        )
+    assert replay_evidence(raw, result.facts.settings).facts == result.facts
 
 
-@pytest.mark.parametrize(
-    "bad", ["arbitrary nonempty input", "\n", "commit abc\n", "--- one\n"]
-)
-def test_unrecognized_nonempty_input_is_rejected(bad):
-    with pytest.raises(ValueError):
-        extract(bad)
+def test_latin1_fixture_bom_fixture_and_unsupported_codecs():
+    latin = extract_evidence(
+        (DATA / "minimal_latin1.diff").read_bytes(), encoding="latin-1", paths="git"
+    ).facts
+    assert latin.sections[0].old.path == latin.sections[0].new.path == "filé.txt"
+    assert latin.settings == EvidenceSettings("iso8859-1", "explicit", "git", "unknown")
+    bom = extract_evidence((DATA / "minimal_bom.diff").read_bytes(), paths="git").facts
+    assert bom.sections[0].edits == (block(2, 2, 2, 2),)
+    assert bom.gaps[0].kind == "bom" and bom.gaps[0].span == ByteRange(0, 3)
+
+    assert extract_evidence(b"").facts.sections == ()
+    assert extract_evidence(b"").facts.complete
+
+    with pytest.raises(ValueError, match="UTF-7"):
+        evidence(b"", encoding="utf_7")
+    for unsupported in ("shift_jis", "cp1252", "unicode_escape"):
+        with pytest.raises(ValueError, match="Unsupported patch encoding"):
+            evidence(patch("x").encode("utf-8"), encoding=unsupported)
+    # Invalid UTF-8 bytes fail decoding cleanly under both auto and explicit utf-8.
+    bad_utf8 = patch("bad", "@@ -1 +1 @@\n-\xff\n+new\n").encode("latin-1")
+    for enc in ("auto", "utf-8"):
+        with pytest.raises(ValueError, match="Cannot decode patch"):
+            evidence(bad_utf8, encoding=enc, paths="git")
+    # Replay refuses mismatched auto codec.
+    with pytest.raises(ValueError, match="Recorded auto encoding"):
+        replay_evidence(
+            patch("x").encode("utf-8"),
+            EvidenceSettings("utf-16-le", "auto", "git", "unknown"),
+        )
 
 
 # Identical output from a revision diff and a no-index, no-prefix diff.
@@ -402,12 +439,6 @@ README_PATCH = (
     b" # Or install with pip\n"
     b" pip install diffchunk\n"
 )
-
-
-def evidence(raw, **settings):
-    from src.comparison import extract_evidence
-
-    return extract_evidence(raw, **settings)
 
 
 @pytest.mark.parametrize(
@@ -440,10 +471,9 @@ def test_evidence_readme_producer_collision(paths, names):
     assert record.sha256 == result.facts.patch_sha256
     assert result.section_bytes(record) == README_PATCH
     assert result.section_bytes(record).endswith(b"\n")
-    assert result.facts.paths_complete == (paths != "unknown")
-    assert result.facts.extraction_complete and result.facts.bytes_complete
+    assert result.facts.unresolved_sides == (2 if paths == "unknown" else 0)
+    assert result.facts.complete == (paths != "unknown")
     assert not result.facts.gaps
-    assert extract_comparison(README_PATCH).sections[0].old_path == "README.md"
 
 
 def test_evidence_counted_records_and_literal_terminal_cr():
@@ -497,7 +527,6 @@ def test_evidence_counted_records_and_literal_terminal_cr():
 )
 def test_evidence_rejects_lines_beyond_no_newline_marker(body):
     raw = patch("f", body).encode()
-    assert extract_comparison(raw).sections[0].coordinate_status == "available"
     with pytest.raises(ValueError, match="no-newline marker"):
         evidence(raw, paths="git")
 
@@ -522,50 +551,8 @@ def test_evidence_allows_other_side_to_continue_after_no_newline_marker(
     assert result.source_bytes(second.events[0]) == b"then\n"
 
 
-@pytest.mark.parametrize(
-    "encoding",
-    [
-        "utf-8",
-        "utf-8-sig",
-        "utf-16",
-        "utf-16-be",
-        "utf-32",
-        "utf-32-be",
-        "latin-1",
-        "cp1252",
-        "shift_jis",
-    ],
-)
-def test_evidence_physical_byte_coverage(encoding):
-    name = "filé" if encoding != "shift_jis" else "名前"
-    first = patch(name, "@@ -1 +1 @@\n-old\fword\n+new\rword\n")
-    second = patch(name, "@@ -1 +1 @@\n-x\n+y")
-    raw = (first + second).encode(encoding)
-    result = evidence(raw, encoding=encoding, paths="git")
-    first_record, second_record = result.facts.sections
-    width_codec = result.facts.settings.line_encoding
-    assert result.section_bytes(first_record) == first.encode(width_codec)
-    assert result.section_bytes(second_record) == second.encode(width_codec)
-    assert first_record.span.end == second_record.span.start
-    assert second_record.span.end == len(raw)
-    assert first_record.old.path == second_record.new.path == name
-    assert first_record.id == 1 and second_record.id == 2
-    prefix = raw[: first_record.span.start]
-    assert [
-        (gap.kind, raw[gap.span.start : gap.span.end]) for gap in result.facts.gaps
-    ] == ([("bom", prefix)] if prefix else [])
-    final = result.hunks[1][0].events[-1]
-    assert final.terminator == "none" and result.source_bytes(final) is None
-    if encoding in ("utf-8-sig", "utf-16", "utf-32"):
-        automatic = evidence(raw, paths="git")
-        assert automatic.facts.sections == result.facts.sections
-        assert automatic.facts.settings.decoding_policy == "auto"
-        assert automatic.facts.settings.line_encoding == width_codec
-
-
-def test_evidence_exclusions_and_bad_neighbors():
+def test_evidence_exclusions_gaps_and_neighbors():
     good = patch("same").encode()
-    bad = patch("bad", "@@ -1 +1 @@\n-\xff\n+new\n").encode("latin-1")
     quote = (
         b'diff --git "a/na\\377" "b/na\\377"\n'
         b'--- "a/na\\377"\n+++ "b/na\\377"\n@@ -1 +1 @@\n-old\n+new\n'
@@ -574,15 +561,16 @@ def test_evidence_exclusions_and_bad_neighbors():
         b"diff --git a/lib b/lib\nindex 111..222 160000\n--- a/lib\n+++ b/lib\n"
         b"@@ -1 +1 @@\n-Subproject commit 111\n+Subproject commit 222\n"
     )
+    unconfirmed = b"diff --git a/empty b/empty\nnew file mode 100644\nindex 000..aaa\n"
     preamble = b"commit abc\nAuthor: Diffchunk\n\n    message\n\n"
     signature = b"-- \n2.46.0.windows.1\n\n"
-    raw = preamble + good + bad + b"\n" + quote + gitlink + good + signature
+    raw = preamble + good + unconfirmed + b"\n" + quote + gitlink + good + signature
     result = evidence(raw, encoding="utf-8", paths="git")
     sections = result.facts.sections
     assert [record.id for record in sections] == list(range(1, 6))
     assert [result.section_bytes(record) for record in sections] == [
         good,
-        bad,
+        unconfirmed,
         quote,
         gitlink,
         good,
@@ -590,24 +578,18 @@ def test_evidence_exclusions_and_bad_neighbors():
     assert [
         (gap.kind, raw[gap.span.start : gap.span.end]) for gap in result.facts.gaps
     ] == [("preamble", preamble), ("unassigned", b"\n"), ("signature", signature)]
-    assert all(gap.reason for gap in result.facts.gaps)
-    assert not result.facts.paths_complete
-    assert not result.facts.extraction_complete
-    assert not result.facts.bytes_complete
     assert result.facts.omissions == 2
-    assert sections[1].old.path == "bad" and sections[1].new.present
-    assert sections[1].reason == "undecodable_hunk_payload"
-    assert sections[1].change_kind == "modify"
-    assert sections[1].edits == (block(1, 1, 1, 1),)
-    assert sections[1].coordinate_status == "available"
-    assert sections[1].text_status == "unavailable"
-    assert result.source_bytes(result.hunks[1][0].events[0]) is None
+    assert result.facts.unresolved_sides == 2
+    assert result.facts.unassigned_gaps == 1
+    assert not result.facts.complete
+    assert sections[1].kind == "add" and sections[1].reason == "unconfirmed_empty_file"
+    assert sections[1].coordinate_status == "unavailable" and sections[1].unsupported
     assert sections[2].old.status == "unresolved" and sections[2].old.present
     assert sections[2].old.reason == "undecodable_path"
     assert sections[2].old.labels[0].raw == r'"a/na\377"'
     assert sections[2].edits == (block(1, 1, 1, 1),)
     assert result.source_bytes(result.hunks[2][0].events[0]) == b"old\n"
-    assert sections[3].reason == "unsupported_gitlink"
+    assert sections[3].kind == "modify" and sections[3].reason == "unsupported_gitlink"
     gitlink_events = result.hunks[3][0].events
     assert [result.source_bytes(event) for event in gitlink_events] == [None, None]
     assert [event.source_reason for event in gitlink_events] == [
@@ -619,8 +601,6 @@ def test_evidence_exclusions_and_bad_neighbors():
         b"Subproject commit 111\n",
         b"Subproject commit 222\n",
     ]
-    with pytest.raises(ValueError):
-        extract_comparison(raw, encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -715,9 +695,8 @@ def test_evidence_ambiguous_names_keep_modes_and_exact_bytes():
     )
     assert record.edits == ()
     assert result.section_bytes(record) == raw
-    assert result.facts.extraction_complete and not result.facts.paths_complete
-    with pytest.raises(ValueError):
-        extract_comparison(raw)
+    assert result.facts.omissions == 0 and result.facts.unresolved_sides == 2
+    assert not result.facts.complete
 
 
 @pytest.mark.parametrize("kind", ["rename", "copy"])
@@ -812,7 +791,7 @@ def test_evidence_binary_absence_and_literal_name():
         record.binary and record.coordinate_status == "unavailable"
         for record in (added, changed)
     )
-    assert result.facts.extraction_complete and result.facts.omissions == 0
+    assert result.facts.omissions == 0 and result.facts.complete
 
 
 GIT_BINARY_PATCH = (
@@ -847,7 +826,6 @@ def test_evidence_bounds_binary_patch_between_text_neighbors():
 )
 def test_evidence_rejects_malformed_binary_record_or_framing(ending):
     raw = GIT_BINARY_PATCH[:-1] + ending
-    assert extract_comparison(raw).sections[0].binary
     with pytest.raises(ValueError, match="Git binary patch"):
         evidence(raw, paths="git")
 
@@ -872,14 +850,15 @@ def test_evidence_sha1_empty_requires_declaration(declared, algorithm, reason):
     assert (record.new_label.algorithm or "unknown") == algorithm
     assert record.new_label.reason == reason
     assert record.new_label.raw == empty
+    assert record.kind == "add"
     if reason:
-        assert (
-            record.kind == "unsupported" and record.reason == "unconfirmed_empty_file"
-        )
-        assert record.change_kind == "add"
+        assert record.reason == "unconfirmed_empty_file"
+        assert record.coordinate_status == "unavailable"
+        assert record.unsupported and record.edits is None
     else:
-        assert record.kind == "add" and record.edits == ()
-    assert extract_comparison(raw).sections[0].kind == "add"
+        assert record.reason is None
+        assert record.coordinate_status == "available"
+        assert not record.unsupported and record.edits == ()
 
 
 def test_evidence_sha256_empty_and_unavailable_object_formats():
@@ -913,16 +892,25 @@ def test_evidence_sha256_empty_and_unavailable_object_formats():
 @pytest.mark.parametrize(
     "bad",
     [
+        b"diff --git a/x b/x\n",
         b"diff --git a/x b/x\nnew file mode 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n",
+        b"diff --cc a/x\n@@@ -1 -1 +1 @@@\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n+b\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1 @@\n-a\n+b\n+extra\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0,0 +0,0 @@\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n same\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -0 +1 @@\n-a\n+b\n",
+        b"diff --git a/x b/x\nnew file mode 100644\n--- /dev/null\n+++ b/x\n@@ -5,0 +1 @@\n+b\n",
+        b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\nindex old..new 100644\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n",
         b"diff --git a/x b/x\nold mode 100644\nnew mode 100755\nindex old..new\n",
         b"diff --git a/x b/y\nrename from x\nrename to y\nsimilarity index 80%\n",
         b"diff --git a/x b/x\n--- /dev/null\n+++ b/x\n@@ -0,0 +2 @@\n+new\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n@@ -1 +1 @@\n-c\n+d\n",
         b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n--- y\n+++ z\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n\\ No newline at end of file\n-a\n+b\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\\ No newline at end of file\n\\ No newline at end of file\n",
+        b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n\\ malformed\n+b\n",
     ],
 )
 def test_evidence_rejects_structural_contradictions_between_neighbors(bad):
@@ -930,12 +918,14 @@ def test_evidence_rejects_structural_contradictions_between_neighbors(bad):
         evidence(patch("one").encode() + bad + patch("three").encode(), paths="git")
 
 
-def test_evidence_rejects_nonphysical_ambiguous_and_nonempty_without_sections():
+def test_evidence_rejects_nonempty_without_sections():
     assert evidence(b"").facts.complete and not evidence(b"").facts.sections
-    for raw in (b"\n", b"\xef\xbb\xbf", b"arbitrary input\n", b"commit abc\n"):
+    for raw in (
+        b"\n",
+        b"\xef\xbb\xbf",
+        b"arbitrary input\n",
+        b"commit abc\n",
+        b"--- one\n",
+    ):
         with pytest.raises(ValueError):
             evidence(raw)
-    with pytest.raises(ValueError, match="physical LF"):
-        evidence(patch("x").replace("\n", "\\n").encode(), encoding="unicode_escape")
-    with pytest.raises(ValueError, match="UTF-7"):
-        evidence(b"", encoding="utf_7")

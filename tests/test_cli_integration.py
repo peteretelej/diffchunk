@@ -53,9 +53,10 @@ def test_one_shot_help(operation):
     assert run.stderr == b""
 
 
-def test_one_shot_info_and_module_boundary():
+def test_one_shot_info_help_and_module_boundary():
     run = _run_cli("cli", "info")
     assert run.returncode == 0 and run.stderr == b""
+    assert run.stdout.endswith(b"\n") and run.stdout.count(b"\n") == 1
     assert json.loads(run.stdout) == {
         "response_version": 1,
         "operation": "info",
@@ -73,9 +74,12 @@ def test_one_shot_info_and_module_boundary():
                 "index",
             ],
             "response_version": 1,
-            "readable_formats": [1],
-            "writable_formats": [1],
-            "parser_compatibility": 1,
+            "readable_formats": [2],
+            "writable_formats": [2],
+            "parser_compatibility": 2,
+            "path_semantics": ["git", "literal", "unknown"],
+            "git_object_formats": ["sha1", "sha256", "unknown"],
+            "projections": ["inventory", "detail", "bytes", "agreement"],
         },
     }
     boundary = subprocess.run(
@@ -92,49 +96,12 @@ def test_one_shot_info_and_module_boundary():
     )
     assert boundary.returncode == 0, boundary.stderr
     assert boundary.stderr == b""
-
-
-def test_evidence_discovery_help_and_module_boundary():
-    run = _run_cli("cli", "info", "--evidence")
-    assert run.returncode == 0 and run.stderr == b""
-    assert run.stdout.endswith(b"\n") and run.stdout.count(b"\n") == 1
-    assert json.loads(run.stdout) == {
-        "response_version": 1,
-        "operation": "info",
-        "result": {
-            "package_version": version("diffchunk"),
-            "operations": ["info", "index", "lookup"],
-            "response_version": 1,
-            "evidence_version": 1,
-            "readable_formats": [2],
-            "writable_formats": [2],
-            "parser_compatibility": 2,
-            "path_semantics": ["git", "literal", "unknown"],
-            "git_object_formats": ["sha1", "sha256", "unknown"],
-            "projections": ["inventory", "detail", "bytes", "agreement"],
-        },
-    }
-    boundary = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys; from src.main import main; sys.argv = ['diffchunk-mcp', 'cli', 'info', '--evidence']; assert main() == 0; assert 'src.server' not in sys.modules",
-        ],
-        cwd=ROOT,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        check=False,
-        timeout=15,
-    )
-    assert boundary.returncode == 0, boundary.stderr
-    assert boundary.stderr == b""
     for op, expected_flags in [
-        ("info", [b"--evidence"]),
+        ("info", [b"--file", b"--expect-id", b"--verify-patch"]),
         ("index", [b"--paths", b"--git-object-format"]),
         (
             "lookup",
             [
-                b"--evidence",
                 b"--paths",
                 b"--git-object-format",
                 b"--bytes",
@@ -148,10 +115,12 @@ def test_evidence_discovery_help_and_module_boundary():
     ]:
         help_run = _run_cli("cli", op, "--help")
         assert help_run.returncode == 0 and help_run.stderr == b""
+        assert b"--evidence" not in help_run.stdout
         for flag in expected_flags:
             assert flag in help_run.stdout, (op, flag)
     for bad in [
-        ["cli", "info", "--evid"],
+        ["cli", "info", "--evidence"],
+        ["cli", "lookup", "--evidence", "--file", "f", "--inventory"],
         ["cli", "index", "--patch", "p", "--out", "o", "--pa", "git"],
         ["cli", "index", "--patch", "p", "--out", "o", "--paths", "invalid"],
         [
@@ -529,7 +498,6 @@ def test_cli_check_sources_direct_saved_acceptance_and_privacy(tmp_path):
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(saved_relocated),
         "--verify-patch",
@@ -671,7 +639,6 @@ def test_cli_check_sources_direct_saved_acceptance_and_privacy(tmp_path):
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(saved_relocated),
         "--verify-patch",
@@ -700,7 +667,6 @@ def test_cli_check_sources_direct_saved_acceptance_and_privacy(tmp_path):
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(saved_relocated),
         "--verify-patch",
@@ -727,7 +693,6 @@ def test_cli_check_sources_direct_saved_acceptance_and_privacy(tmp_path):
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(saved_relocated),
         "--verify-patch",
@@ -750,7 +715,6 @@ def test_cli_check_sources_direct_saved_acceptance_and_privacy(tmp_path):
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(saved_relocated),
         "--verify-patch",
@@ -864,8 +828,8 @@ def test_cli_check_sources_abbreviated_misleading_path_and_saved_encoding_replay
     assert abbr_res["git_blobs"]["old"]["status"] == "unavailable"
     assert abbr_res["git_blobs"]["old"]["reason"] == "abbreviated_git_object_label"
 
-    # Saved replay of auto-selected UTF-16 BOM and auto-selected non-UTF-8 (cp1252)
-    # preserves original auto policy and independent blob comparison even when text is unavailable.
+    # Saved replay of auto-selected UTF-16 BOM preserves original auto policy and
+    # independent blob comparison even when text is unavailable.
     utf16_text = (
         f"diff --git a/u.txt b/u.txt\n"
         f"index {old_blob}..{new_blob} 100644\n"
@@ -882,8 +846,6 @@ def test_cli_check_sources_abbreviated_misleading_path_and_saved_encoding_replay
         str(utf16_patch),
         "--out",
         str(utf16_saved),
-        "--paths",
-        "git",
         "--git-object-format",
         "sha1",
     )
@@ -893,7 +855,6 @@ def test_cli_check_sources_abbreviated_misleading_path_and_saved_encoding_replay
         "cli",
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         str(utf16_saved),
         "--verify-patch",
@@ -909,78 +870,19 @@ def test_cli_check_sources_abbreviated_misleading_path_and_saved_encoding_replay
     )
     assert u16_chk.returncode == 0 and u16_chk.stderr == b""
     u16_res = json.loads(u16_chk.stdout)["result"]
-    assert u16_res["settings"]["decoding_policy"] == "auto"
-    assert u16_res["settings"]["encoding"] == "utf-16"
-    assert u16_res["settings"]["bom_length"] == 2
+    assert u16_res["settings"] == {
+        "encoding": u16_res["settings"]["encoding"],
+        "decoding_policy": "auto",
+        "paths": "unknown",
+        "git_object_format": "sha1",
+    }
+    assert u16_res["settings"]["encoding"] in ("utf-16-le", "utf-16-be")
     assert u16_res["transformation"] == {
         "status": "insufficient_evidence",
         "reason": "unproven_source_encoding",
     }
     assert u16_res["git_blobs"]["old"]["status"] == "match"
     assert u16_res["git_blobs"]["new"]["status"] == "match"
-
-    # Auto-selected non-UTF-8 (shift_jis) saved replay preserves auto policy and blob results.
-    sjis_old = ("日本語のテキストファイルの内容を変更しました\n" * 8).encode(
-        "shift_jis"
-    )
-    sjis_new = ("新しい日本語のテキストファイルの内容です\n" * 8).encode("shift_jis")
-    sjis_patch_text = (
-        f"diff --git a/名前.txt b/名前.txt\n"
-        f"index {_git_blob(sjis_old, 'sha1')}..{_git_blob(sjis_new, 'sha1')} 100644\n"
-        f"--- a/名前.txt\n+++ b/名前.txt\n"
-        f"@@ -1,8 +1,8 @@\n"
-        + "-日本語のテキストファイルの内容を変更しました\n" * 8
-        + "+新しい日本語のテキストファイルの内容です\n" * 8
-    )
-    sjis_patch = tmp_path / "sjis.diff"
-    sjis_patch.write_bytes(sjis_patch_text.encode("shift_jis"))
-    sjis_saved = tmp_path / "sjis.json"
-    idx_sjis = _run_cli(
-        "cli",
-        "index",
-        "--patch",
-        str(sjis_patch),
-        "--out",
-        str(sjis_saved),
-        "--paths",
-        "git",
-        "--git-object-format",
-        "sha1",
-    )
-    assert idx_sjis.returncode == 0, idx_sjis.stderr
-    sjis_id = json.loads(idx_sjis.stdout)["result"]["snapshot_id"]
-    sjis_old_f = tmp_path / "sjis_old.txt"
-    sjis_new_f = tmp_path / "sjis_new.txt"
-    sjis_old_f.write_bytes(sjis_old)
-    sjis_new_f.write_bytes(sjis_new)
-    sjis_chk = _run_cli(
-        "cli",
-        "lookup",
-        "--check-sources",
-        "--evidence",
-        "--file",
-        str(sjis_saved),
-        "--verify-patch",
-        str(sjis_patch),
-        "--expect-id",
-        sjis_id,
-        "--section-id",
-        "1",
-        "--old-file",
-        str(sjis_old_f),
-        "--new-file",
-        str(sjis_new_f),
-    )
-    assert sjis_chk.returncode == 0 and sjis_chk.stderr == b""
-    sjis_res = json.loads(sjis_chk.stdout)["result"]
-    assert sjis_res["settings"]["decoding_policy"] == "auto"
-    assert sjis_res["settings"]["encoding"] != "utf-8"
-    assert sjis_res["transformation"] == {
-        "status": "insufficient_evidence",
-        "reason": "unproven_source_encoding",
-    }
-    assert sjis_res["git_blobs"]["old"]["status"] == "match"
-    assert sjis_res["git_blobs"]["new"]["status"] == "match"
 
 
 def test_cli_check_sources_rejections(tmp_path):
@@ -989,14 +891,7 @@ def test_cli_check_sources_rejections(tmp_path):
         b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
         b"diff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -1 +1 @@\n-c\n+d\n"
     )
-    saved_v1 = tmp_path / "v1.json"
     saved_v2 = tmp_path / "v2.json"
-    assert (
-        _run_cli(
-            "cli", "index", "--patch", str(patch_path), "--out", str(saved_v1)
-        ).returncode
-        == 0
-    )
     idx2 = _run_cli(
         "cli",
         "index",
@@ -1156,7 +1051,7 @@ def test_cli_check_sources_rejections(tmp_path):
             "--section-id",
             "99",
         ],
-        # Missing/wrong identity, missing paths/evidence/verify-patch, legacy format 1.
+        # Missing/wrong identity, missing verify-patch, and mismatched default unknown paths ID.
         [
             "cli",
             "lookup",
@@ -1198,34 +1093,6 @@ def test_cli_check_sources_rejections(tmp_path):
             "--check-sources",
             "--file",
             str(saved_v2),
-            "--verify-patch",
-            str(patch_path),
-            "--expect-id",
-            snap_id,
-            "--section-id",
-            "1",
-        ],
-        [
-            "cli",
-            "lookup",
-            "--check-sources",
-            "--evidence",
-            "--file",
-            str(saved_v2),
-            "--expect-id",
-            snap_id,
-            "--section-id",
-            "1",
-        ],
-        [
-            "cli",
-            "lookup",
-            "--check-sources",
-            "--evidence",
-            "--file",
-            str(saved_v1),
-            "--verify-patch",
-            str(patch_path),
             "--expect-id",
             snap_id,
             "--section-id",

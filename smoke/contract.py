@@ -1,4 +1,4 @@
-"""Check installed command-line navigation and the server's stdio contract."""
+"""Check installed command-line navigation, format 2 comparisons, and the server's stdio contract."""
 
 import asyncio
 import base64
@@ -14,8 +14,6 @@ from tempfile import TemporaryDirectory
 
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-
-LEGACY_LAUNCHER_ENV = "DIFFCHUNK_SMOKE_LEGACY_LAUNCHER"
 
 STRING = {"type": "string"}
 BOOLEAN_TRUE = {"type": "boolean", "default": True}
@@ -65,6 +63,28 @@ rename to new.py
 -obsolete
  end
 """
+
+# Authentic format 1 saved comparison produced by diffchunk 1.1.0.
+LEGACY_FORMAT_1_SAVED = (
+    b'{"counts":{"edit_blocks":4,"omissions":0,"sections":3},"facts":{"omissions":0,'
+    b'"parser_compatibility":1,"patch_sha256":"830027cbe659bfa3624c251385477b2a966f340cbb8b3b9db372b4898514db97",'
+    b'"sections":[{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":11,"start_line":11},"old":{"end_line":11,"start_line":11}},'
+    b'{"new":null,"old":{"end_line":13,"start_line":13}}],"id":1,"kind":"rename",'
+    b'"new_mode":null,"new_path":"new.py","old_mode":null,"old_path":"old.py","reason":null},'
+    b'{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":1,"start_line":1},"old":{"end_line":1,"start_line":1}}],'
+    b'"id":2,"kind":"modify","new_mode":null,"new_path":"app.py","old_mode":null,"old_path":"app.py","reason":null},'
+    b'{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":null,"old":{"end_line":1,"start_line":1}}],"id":3,"kind":"delete",'
+    b'"new_mode":null,"new_path":null,"old_mode":"100644","old_path":"gone.py","reason":null}],'
+    b'"settings":{"decoding_policy":"auto","encoding":"utf-8"}},"format":"diffchunk-comparison",'
+    b'"format_version":1,"integrity":"431716dc7f6677da9f24cbf77b6b49f3ee3b4e7a6e97dcdcdf9a4e1050e6eaf1",'
+    b'"parser_compatibility":1,"patch_sha256":"830027cbe659bfa3624c251385477b2a966f340cbb8b3b9db372b4898514db97",'
+    b'"provenance":{"comparison_settings":{"mode":"legacy"},"new_revision":"head110",'
+    b'"old_revision":"base110","repository":"example/legacy"},'
+    b'"snapshot_id":"59d929722a1fdbb6629925e9b53e02b99edfdb730f6828a21ce88fdf7376e1cc"}'
+)
 
 
 def _git_blob_sha1(data):
@@ -129,20 +149,6 @@ EVIDENCE_SECTION_2 = (
 )
 EVIDENCE_PATCH = EVIDENCE_SECTION_1 + EVIDENCE_SECTION_2
 
-CROSS_VERSION_PATCH = b"".join(
-    (
-        f"diff --git a/src/mod_{i:02d}_section.py b/src/mod_{i:02d}_section.py\n"
-        f"--- a/src/mod_{i:02d}_section.py\n"
-        f"+++ b/src/mod_{i:02d}_section.py\n"
-        f"@@ -1,3 +1,3 @@\n"
-        f" head_{i}\n"
-        f"-before_{i}\n"
-        f"+after_{i}\n"
-        f" tail_{i}\n"
-    ).encode("ascii")
-    for i in range(1, 6)
-)
-
 
 def _clean_env():
     env = os.environ.copy()
@@ -151,7 +157,6 @@ def _clean_env():
         "PYTHONHOME",
         "DIFFCHUNK_MAX_CHUNK_BYTES",
         "DIFFCHUNK_MAX_OUTPUT_BYTES",
-        LEGACY_LAUNCHER_ENV,
     ):
         env.pop(key, None)
     env["PYTHONNOUSERSITE"] = "1"
@@ -189,11 +194,15 @@ def check_cli(launcher, directory):
         )
         return raw if status else result
 
+    def invoke_raw(operation, *args):
+        return _run_cli(launcher, directory, env, operation, *args, status=0)
+
     info = invoke("info")
     assert info["package_version"] == version("diffchunk"), info
     assert info["response_version"] == 1, info
-    assert info["parser_compatibility"] == 1, info
-    assert 1 in info["readable_formats"] and 1 in info["writable_formats"], info
+    assert "evidence_version" not in info, info
+    assert info["parser_compatibility"] == 2, info
+    assert info["readable_formats"] == [2] and info["writable_formats"] == [2], info
     assert {
         "info",
         "index",
@@ -205,195 +214,35 @@ def check_cli(launcher, directory):
         "file",
         "files",
     } <= set(info["operations"]), info
-    print(
-        "Candidate legacy capabilities:"
-        f" package={info['package_version']}"
-        f" response={info['response_version']}"
-        f" parser={info['parser_compatibility']}"
-        f" readable={info['readable_formats']}"
-        f" writable={info['writable_formats']}",
-        flush=True,
-    )
-    assert b"usage:" in invoke("lookup", status=2)
-
-    patch = directory / "rename.diff"
-    patch.write_bytes(RENAME_PATCH)
-    listed = invoke("list", "--patch", patch)
-    (chunk,) = listed["chunks"]
-    assert chunk["files"] == ["old.py", "new.py"], chunk
-    assert chunk["file_details"] == [
-        {"path": "new.py", "lines": 13, "added": 1, "removed": 2}
-    ], chunk
-    assert "-obsolete" in invoke("chunk", "--patch", patch, "--number", "1")
-
-    provenance = {
-        "repository": "example/project",
-        "old_revision": "base",
-        "new_revision": "head",
-        "comparison_settings": {"rename_detection": True},
-    }
-    preparation = [
-        "--repository",
-        provenance["repository"],
-        "--old-revision",
-        provenance["old_revision"],
-        "--new-revision",
-        provenance["new_revision"],
-        "--comparison-settings",
-        json.dumps(provenance["comparison_settings"]),
-    ]
-    selectors = ["--path", "old.py", "--path", "new.py"]
-    direct = invoke("lookup", "--patch", patch, *preparation, *selectors)
-    scope = {"sections": 1, "omissions": 0, "complete": True}
-    section = {
-        "id": 1,
-        "kind": "rename",
-        "old_path": "old.py",
-        "new_path": "new.py",
-        "old_mode": None,
-        "new_mode": None,
-        "binary": False,
-        "coordinate_status": "available",
-        "reason": None,
-    }
-    detail = {
-        **section,
-        "edits": [
-            {
-                "old": {"start_line": 11, "end_line": 11},
-                "new": {"start_line": 11, "end_line": 11},
-            },
-            {"old": {"start_line": 13, "end_line": 13}, "new": None},
-        ],
-        "edit_offset": 0,
-        "section_final": True,
-    }
-    assert direct["sections"] == [detail], direct
-    assert direct["patch_verified"] is True, direct
-    assert direct["provenance"] == provenance, direct
-    assert direct["scope"] == scope, direct
-    assert direct["delivery_complete"] is True and direct["continuation"] is None, (
-        direct
-    )
-    assert direct["totals"] == {
-        "matched_sections": 1,
-        "requested_paths": 2,
-        "requested_section_ids": 0,
-        "missing_paths": 0,
-        "missing_section_ids": 0,
-    }, direct
-    assert (
-        direct["missing_paths"]
-        == direct["missing_section_ids"]
-        == direct["omissions"]
-        == []
-    ), direct
-
-    destination = directory / "comparison.json"
-    receipt = invoke("index", "--patch", patch, "--out", destination, *preparation)
-    assert receipt == {
-        "format": "diffchunk-comparison",
-        "format_version": 1,
-        "parser_compatibility": 1,
-        "snapshot_id": direct["snapshot_id"],
-        "patch_sha256": hashlib.sha256(RENAME_PATCH).hexdigest(),
-        "counts": {"sections": 1, "edit_blocks": 2, "omissions": 0},
-    }, receipt
-    assert direct["patch_sha256"] == receipt["patch_sha256"], direct
-    saved = ["--file", destination, "--expect-id", receipt["snapshot_id"]]
-    verified = invoke("lookup", *saved, "--verify-patch", patch, *selectors)
-    assert verified == direct, verified
-    patch.write_bytes(RENAME_PATCH.replace(b"obsolete", b"modified"))
-    assert patch.stat().st_size == len(RENAME_PATCH)
-    assert b"digest" in invoke(
-        "lookup", *saved, "--verify-patch", patch, *selectors, status=1
-    )
-
-    moved = directory / "moved.json"
-    destination.rename(moved)
-    patch.unlink()
-    saved = ["--file", moved, "--expect-id", receipt["snapshot_id"]]
-    inspected = invoke("info", *saved)
-    assert all(inspected[key] == value for key, value in receipt.items()), inspected
-    assert inspected["provenance"] == provenance and inspected["scope"] == scope, (
-        inspected
-    )
-    assert inspected["patch_verified"] is False, inspected
-    assert b"snapshot ID" in invoke(
-        "info", "--file", moved, "--expect-id", "0" * 64, status=1
-    )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        inventory_future = pool.submit(invoke, "lookup", *saved, "--inventory")
-        detail_future = pool.submit(invoke, "lookup", *saved, *selectors)
-        inventory = inventory_future.result()
-        historical = detail_future.result()
-    assert historical == {**direct, "patch_verified": False}, historical
-    assert inventory["sections"] == [section], inventory
-    assert inventory["snapshot_id"] == receipt["snapshot_id"], inventory
-    assert inventory["scope"] == scope and inventory["patch_verified"] is False, (
-        inventory
-    )
-    assert (
-        inventory["delivery_complete"] is True and inventory["continuation"] is None
-    ), inventory
-    assert (
-        inventory["totals"]["matched_sections"] == 1 and not inventory["omissions"]
-    ), inventory
-    for data in [
-        moved.read_bytes(),
-        json.dumps(inspected).encode(),
-        json.dumps(historical).encode(),
-        json.dumps(inventory).encode(),
-    ]:
-        for marker in (
-            b"diff --git",
-            b"@@ -10",
-            b"obsolete",
-            b'"between"',
-            b'"keep"',
-            b'"end"',
-        ):
-            assert marker not in data, marker
-    print(
-        "Installed CLI passed capabilities, live navigation and independent saved comparison checks.",
-        flush=True,
-    )
-
-
-def check_evidence_cli(launcher, directory):
-    env = _clean_env()
-
-    def invoke(operation, *args, status=0):
-        raw, result = _run_cli(
-            launcher, directory, env, operation, *args, status=status
-        )
-        return raw if status else result
-
-    def invoke_raw(operation, *args):
-        return _run_cli(launcher, directory, env, operation, *args, status=0)
-
-    info = invoke("info", "--evidence")
-    assert info["package_version"] == version("diffchunk"), info
-    assert info["response_version"] == 1, info
-    assert info["evidence_version"] == 1, info
-    assert info["parser_compatibility"] == 2, info
-    assert info["readable_formats"] == [2] and info["writable_formats"] == [2], info
-    assert {"info", "index", "lookup"} <= set(info["operations"]), info
     assert {"git", "literal", "unknown"} <= set(info["path_semantics"]), info
     assert {"sha1", "sha256", "unknown"} <= set(info["git_object_formats"]), info
     assert {"inventory", "detail", "bytes", "agreement"} <= set(info["projections"]), (
         info
     )
     print(
-        "Candidate evidence capabilities:"
-        f" evidence={info['evidence_version']}"
+        "Candidate capabilities:"
+        f" package={info['package_version']}"
+        f" response={info['response_version']}"
         f" parser={info['parser_compatibility']}"
         f" formats={info['readable_formats']}/{info['writable_formats']}"
         f" projections={info['projections']}",
         flush=True,
     )
+    assert b"usage:" in invoke("lookup", status=2)
+    assert b"--evidence" in invoke("info", "--evidence", status=2)
 
+    # Live navigation commands stay intact.
+    rename_patch = directory / "rename.diff"
+    rename_patch.write_bytes(RENAME_PATCH)
+    listed = invoke("list", "--patch", rename_patch)
+    (chunk,) = listed["chunks"]
+    assert chunk["files"] == ["old.py", "new.py"], chunk
+    assert chunk["file_details"] == [
+        {"path": "new.py", "lines": 13, "added": 1, "removed": 2}
+    ], chunk
+    assert "-obsolete" in invoke("chunk", "--patch", rename_patch, "--number", "1")
+
+    # Unified format 2 comparison, bytes pagination, and source agreement checks.
     patch = directory / "evidence.diff"
     patch.write_bytes(EVIDENCE_PATCH)
     old_src = directory / "old_src.py"
@@ -430,7 +279,7 @@ def check_evidence_cli(launcher, directory):
     patch_sha256 = hashlib.sha256(EVIDENCE_PATCH).hexdigest()
 
     direct_inv = invoke("lookup", "--patch", patch, *git_prep, "--inventory")
-    assert direct_inv["evidence_version"] == 1, direct_inv
+    assert "evidence_version" not in direct_inv, direct_inv
     assert direct_inv["parser_compatibility"] == 2, direct_inv
     assert direct_inv["projection"] == "inventory", direct_inv
     assert direct_inv["patch_verified"] is True, direct_inv
@@ -442,9 +291,6 @@ def check_evidence_cli(launcher, directory):
         "unresolved_sides": 0,
         "excluded_gaps": 0,
         "unassigned_gaps": 0,
-        "extraction_complete": True,
-        "paths_complete": True,
-        "bytes_complete": True,
         "complete": True,
     }, direct_inv
     sec1, sec2 = direct_inv["sections"]
@@ -491,10 +337,26 @@ def check_evidence_cli(launcher, directory):
         }
     ], direct_detail
 
+    # Default --paths is unknown, standalone --git-object-format works, and literal keeps prefixes.
+    default_inv = invoke(
+        "lookup", "--patch", patch, "--git-object-format", "sha1", "--inventory"
+    )
+    assert default_inv["settings"]["paths"] == "unknown", default_inv
+    assert default_inv["settings"]["git_object_format"] == "sha1", default_inv
+    assert default_inv["sections"][0]["old"]["status"] == "unresolved", default_inv
     literal_inv = invoke(
         "lookup", "--patch", patch, "--paths", "literal", "--inventory"
     )
-    assert literal_inv["snapshot_id"] != direct_inv["snapshot_id"], literal_inv
+    assert (
+        len(
+            {
+                direct_inv["snapshot_id"],
+                default_inv["snapshot_id"],
+                literal_inv["snapshot_id"],
+            }
+        )
+        == 3
+    )
     assert literal_inv["settings"]["paths"] == "literal", literal_inv
     assert literal_inv["settings"]["git_object_format"] == "unknown", literal_inv
     assert [
@@ -504,7 +366,7 @@ def check_evidence_cli(launcher, directory):
         (2, "a/pkg/app.py", "b/pkg/app.py"),
     ], literal_inv
 
-    destination = directory / "evidence.json"
+    destination = directory / "comparison.json"
     receipt = invoke("index", "--patch", patch, "--out", destination, *git_prep)
     assert receipt == {
         "format": "diffchunk-comparison",
@@ -523,9 +385,9 @@ def check_evidence_cli(launcher, directory):
         },
     }, receipt
 
-    moved = directory / "moved-evidence.json"
+    moved = directory / "moved-comparison.json"
     destination.rename(moved)
-    saved = ["--evidence", "--file", moved, "--expect-id", receipt["snapshot_id"]]
+    saved = ["--file", moved, "--expect-id", receipt["snapshot_id"]]
     saved_inv = invoke("lookup", *saved, "--verify-patch", patch, "--inventory")
     assert saved_inv == direct_inv, saved_inv
     saved_detail = invoke(
@@ -677,12 +539,11 @@ def check_evidence_cli(launcher, directory):
 
     wrong_id = "0" * 64
     assert b"snapshot ID" in invoke(
-        "info", "--evidence", "--file", moved, "--expect-id", wrong_id, status=1
+        "info", "--file", moved, "--expect-id", wrong_id, status=1
     )
     assert b"snapshot ID" in invoke(
         "lookup",
         "--bytes",
-        "--evidence",
         "--file",
         moved,
         "--expect-id",
@@ -696,7 +557,6 @@ def check_evidence_cli(launcher, directory):
     assert b"snapshot ID" in invoke(
         "lookup",
         "--check-sources",
-        "--evidence",
         "--file",
         moved,
         "--expect-id",
@@ -750,9 +610,12 @@ def check_evidence_cli(launcher, directory):
     inspected = invoke("info", *saved)
     assert all(inspected[key] == value for key, value in receipt.items()), inspected
     assert inspected["patch_verified"] is False, inspected
-    hist_inv = invoke("lookup", *saved, "--inventory")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        inv_future = pool.submit(invoke, "lookup", *saved, "--inventory")
+        det_future = pool.submit(invoke, "lookup", *saved, "--path", "pkg/app.py")
+        hist_inv = inv_future.result()
+        hist_detail = det_future.result()
     assert hist_inv == {**direct_inv, "patch_verified": False}, hist_inv
-    hist_detail = invoke("lookup", *saved, "--path", "pkg/app.py")
     assert hist_detail == {**direct_detail, "patch_verified": False}, hist_detail
 
     invoke("lookup", "--bytes", *saved, "--section-id", "1", status=1)
@@ -814,170 +677,17 @@ def check_evidence_cli(launcher, directory):
         ):
             assert marker not in data, marker
 
-    print(
-        f"Installed CLI passed versioned evidence checks ({pages} reassembled byte pages, source agreement, stale control and post-removal bounds).",
-        flush=True,
-    )
-
-
-def check_cross_version(launcher, directory):
-    raw_legacy = os.environ.get(LEGACY_LAUNCHER_ENV)
-    if raw_legacy is None:
-        return
-    assert raw_legacy and Path(raw_legacy).is_absolute(), (
-        f"{LEGACY_LAUNCHER_ENV} must be an absolute path: {raw_legacy!r}"
-    )
-    legacy = Path(raw_legacy).resolve(strict=True)
-    assert legacy.is_file(), legacy
-    assert legacy != launcher and not os.path.samefile(launcher, legacy), (
-        launcher,
-        legacy,
-    )
-
-    env = _clean_env()
-
-    def invoke(target, operation, *args, status=0):
-        raw, result = _run_cli(target, directory, env, operation, *args, status=status)
-        return raw if status else result
-
-    def invoke_raw(target, operation, *args):
-        return _run_cli(target, directory, env, operation, *args, status=0)
-
-    legacy_info = invoke(legacy, "info")
-    assert legacy_info["package_version"] == "1.1.0", legacy_info
-    assert legacy_info["response_version"] == 1, legacy_info
-    assert legacy_info["parser_compatibility"] == 1, legacy_info
-    assert legacy_info["readable_formats"] == [1], legacy_info
-    assert legacy_info["writable_formats"] == [1], legacy_info
-    assert {"info", "index", "lookup"} <= set(legacy_info["operations"]), legacy_info
-    evidence_reject = invoke(legacy, "info", "--evidence", status=2)
-    assert b"--evidence" in evidence_reject, evidence_reject
-    print(
-        f"Legacy reference launcher: {legacy}"
-        f" (package={legacy_info['package_version']}"
-        f" response={legacy_info['response_version']}"
-        f" parser={legacy_info['parser_compatibility']}"
-        f" formats={legacy_info['readable_formats']}/{legacy_info['writable_formats']})",
-        flush=True,
-    )
-
-    patch = directory / "cross.diff"
-    patch.write_bytes(CROSS_VERSION_PATCH)
-    old_v1_file = directory / "legacy-v1.json"
-    cand_v1_file = directory / "candidate-v1.json"
-    cand_v2_file = directory / "candidate-v2.json"
-
-    prep = [
-        "--repository",
-        "example/project",
-        "--old-revision",
-        "base",
-        "--new-revision",
-        "head",
-    ]
-    old_receipt = invoke(legacy, "index", "--patch", patch, "--out", old_v1_file, *prep)
-    assert old_receipt["format_version"] == 1, old_receipt
-    assert old_receipt["parser_compatibility"] == 1, old_receipt
-    assert old_receipt["counts"]["sections"] == 5, old_receipt
-    old_v1_bytes = old_v1_file.read_bytes()
-
-    base_query = [
-        "--file",
-        old_v1_file,
-        "--expect-id",
-        old_receipt["snapshot_id"],
-        "--verify-patch",
-        patch,
-        "--inventory",
-    ]
-    full_raw, full_page = invoke_raw(legacy, "lookup", *base_query)
-    assert full_page["delivery_complete"] is True and len(full_page["sections"]) == 5
-    max_bytes = len(full_raw) - 520
-    paged_query = [*base_query, "--max-bytes", str(max_bytes)]
-
-    first_raw, first_page = invoke_raw(legacy, "lookup", *paged_query)
-    assert len(first_raw) <= max_bytes, (len(first_raw), max_bytes)
-    assert first_page["delivery_complete"] is False, first_page
-    assert isinstance(first_page["continuation"], str) and first_page["continuation"]
-
-    seen_sections = list(first_page["sections"])
-    old_token = first_page["continuation"]
-    cand_token = first_page["continuation"]
-    resumed_pages = 0
-    while old_token is not None:
-        old_raw, old_page = invoke_raw(
-            legacy, "lookup", *paged_query, "--continuation", old_token
-        )
-        cand_raw, cand_page = invoke_raw(
-            launcher, "lookup", *paged_query, "--continuation", cand_token
-        )
-        assert len(old_raw) <= max_bytes and len(cand_raw) <= max_bytes
-        assert cand_page == old_page, (cand_page, old_page)
-        assert cand_raw == old_raw
-        seen_sections.extend(cand_page["sections"])
-        resumed_pages += 1
-        old_token = old_page["continuation"]
-        cand_token = cand_page["continuation"]
-    assert resumed_pages >= 2, resumed_pages
-    assert seen_sections == full_page["sections"]
-    assert old_v1_file.read_bytes() == old_v1_bytes
-
-    cand_v1_receipt = invoke(
-        launcher, "index", "--patch", patch, "--out", cand_v1_file, *prep
-    )
-    assert cand_v1_receipt == old_receipt, cand_v1_receipt
-    cand_v1_bytes = cand_v1_file.read_bytes()
-    old_inspected = invoke(
-        legacy,
-        "info",
-        "--file",
-        cand_v1_file,
-        "--expect-id",
-        cand_v1_receipt["snapshot_id"],
-        "--verify-patch",
-        patch,
-    )
-    assert old_inspected["snapshot_id"] == cand_v1_receipt["snapshot_id"]
-    assert old_inspected["patch_verified"] is True
-    old_opened = invoke(
-        legacy,
-        "lookup",
-        "--file",
-        cand_v1_file,
-        "--expect-id",
-        cand_v1_receipt["snapshot_id"],
-        "--inventory",
-    )
-    assert old_opened["delivery_complete"] is True
-    assert old_opened["sections"] == full_page["sections"]
-    assert cand_v1_file.read_bytes() == cand_v1_bytes
-
-    cand_v2_receipt = invoke(
-        launcher,
-        "index",
-        "--patch",
-        patch,
-        "--out",
-        cand_v2_file,
-        "--paths",
-        "git",
-        "--git-object-format",
-        "sha1",
-        *prep,
-    )
-    assert cand_v2_receipt["format_version"] == 2, cand_v2_receipt
-    assert cand_v2_receipt["parser_compatibility"] == 2, cand_v2_receipt
-    cand_v2_bytes = cand_v2_file.read_bytes()
-    info_err = invoke(legacy, "info", "--file", cand_v2_file, status=1)
-    assert b"Error:" in info_err and b"saved comparison" in info_err, info_err
-    lookup_err = invoke(
-        legacy, "lookup", "--file", cand_v2_file, "--inventory", status=1
-    )
-    assert b"Error:" in lookup_err and b"saved comparison" in lookup_err, lookup_err
-    assert cand_v2_file.read_bytes() == cand_v2_bytes
+    # Authentic format 1 saved file is rejected with regeneration guidance without mutation.
+    legacy_file = directory / "legacy-v1.json"
+    legacy_file.write_bytes(LEGACY_FORMAT_1_SAVED)
+    info_err = invoke("info", "--file", legacy_file, status=1)
+    assert b"format version 1" in info_err and b"cli index" in info_err, info_err
+    lookup_err = invoke("lookup", "--file", legacy_file, "--inventory", status=1)
+    assert b"format version 1" in lookup_err and b"cli index" in lookup_err, lookup_err
+    assert legacy_file.read_bytes() == LEGACY_FORMAT_1_SAVED
 
     print(
-        f"Cross-version legacy reference checks passed ({resumed_pages + 1} v1 pages matched oracle, candidate v1 accepted, candidate v2 rejected without mutation).",
+        f"Installed CLI passed capabilities, live navigation, format 2 comparisons ({pages} reassembled byte pages, source agreement, stale control, post-removal bounds) and format 1 rejection.",
         flush=True,
     )
 
@@ -1063,8 +773,4 @@ if __name__ == "__main__":
     print(f"Installed launcher: {launcher}", flush=True)
     with TemporaryDirectory() as directory:
         check_cli(launcher, Path(directory).resolve())
-    with TemporaryDirectory() as directory:
-        check_evidence_cli(launcher, Path(directory).resolve())
-    with TemporaryDirectory() as directory:
-        check_cross_version(launcher, Path(directory).resolve())
     asyncio.run(main(str(launcher)))

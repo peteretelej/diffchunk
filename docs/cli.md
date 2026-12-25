@@ -63,8 +63,8 @@ It reads the original patch, including sections the chunk filters skipped.
 
 ```sh
 # List original sections, then get the edits for the first section
-diffchunk-mcp cli lookup --patch changes.diff --inventory --text
-diffchunk-mcp cli lookup --patch changes.diff --section-id 1 --text
+diffchunk-mcp cli lookup --patch changes.diff --paths git --inventory --text
+diffchunk-mcp cli lookup --patch changes.diff --paths git --section-id 1 --text
 ```
 
 - [Save a comparison](comparisons.md) to look up lines later without the patch.
