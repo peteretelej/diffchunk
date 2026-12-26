@@ -54,10 +54,13 @@ def test_one_shot_help(operation):
 
 
 def test_one_shot_info_help_and_module_boundary():
+    from src.comparison import ASCII_SUPERSET_CODECS, SUPPORTED_CODECS
+
     run = _run_cli("cli", "info")
     assert run.returncode == 0 and run.stderr == b""
     assert run.stdout.endswith(b"\n") and run.stdout.count(b"\n") == 1
-    assert json.loads(run.stdout) == {
+    payload = json.loads(run.stdout)
+    assert payload == {
         "response_version": 1,
         "operation": "info",
         "result": {
@@ -79,9 +82,17 @@ def test_one_shot_info_help_and_module_boundary():
             "parser_compatibility": 3,
             "path_semantics": ["git", "literal", "unknown"],
             "git_object_formats": ["sha1", "sha256", "unknown"],
-            "projections": ["inventory", "detail", "bytes", "agreement"],
+            "projections": ["inventory", "detail", "bytes", "agreement", "text"],
+            "encodings": sorted(SUPPORTED_CODECS),
+            "content_encodings": sorted(ASCII_SUPERSET_CODECS),
         },
     }
+    res = payload["result"]
+    assert len(res["content_encodings"]) == 35
+    for codec in ("utf-8", "cp1252", "shift_jis", "utf-16-le", "utf-32-le"):
+        assert codec in res["encodings"]
+    for transport in ("utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"):
+        assert transport not in res["content_encodings"]
     boundary = subprocess.run(
         [
             sys.executable,
@@ -106,6 +117,10 @@ def test_one_shot_info_help_and_module_boundary():
                 b"--git-object-format",
                 b"--bytes",
                 b"--check-sources",
+                b"--section-text",
+                b"--content-encoding",
+                b"--old-encoding",
+                b"--new-encoding",
                 b"--old-file",
                 b"--old-absent",
                 b"--new-file",
@@ -1099,6 +1114,408 @@ def test_cli_check_sources_rejections(tmp_path):
             "1",
         ],
     ]
+    for args in bad_invocations:
+        res = _run_cli(*args)
+        assert res.returncode == 1 and res.stdout == b"", (
+            args,
+            res.returncode,
+            res.stderr,
+        )
+        assert b"Error:" in res.stderr
+
+
+def test_cli_section_text_direct_saved_parity_and_pretty_text(tmp_path):
+    fixture = ROOT / "tests" / "test_data" / "mixed_encoding" / "mixed.patch"
+    patch_bytes = fixture.read_bytes()
+    patch_path = tmp_path / "mixed.patch"
+    patch_path.write_bytes(patch_bytes)
+
+    saved_initial = tmp_path / "mixed.json"
+    idx = _run_cli(
+        "cli",
+        "index",
+        "--patch",
+        str(patch_path),
+        "--out",
+        str(saved_initial),
+        "--paths",
+        "literal",
+    )
+    assert idx.returncode == 0 and idx.stderr == b""
+    snapshot_id = json.loads(idx.stdout)["result"]["snapshot_id"]
+
+    moved_dir = tmp_path / "moved"
+    moved_dir.mkdir()
+    saved_moved = moved_dir / "relocated.json"
+    saved_initial.rename(saved_moved)
+
+    for section_id, extra_flags, expected_text in [
+        ("1", [], "café"),
+        ("2", ["--content-encoding", "cp1252"], "“price €”"),
+        ("3", ["--content-encoding", "shift_jis"], "日本語"),
+        ("2", ["--content-encoding", "cp1252", "--text"], "“price €”"),
+    ]:
+        direct = _run_cli(
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "literal",
+            "--expect-id",
+            snapshot_id,
+            "--section-id",
+            section_id,
+            *extra_flags,
+        )
+        assert direct.returncode == 0 and direct.stderr == b"", direct.stderr
+        saved = _run_cli(
+            "cli",
+            "lookup",
+            "--section-text",
+            "--file",
+            str(saved_moved),
+            "--verify-patch",
+            str(patch_path),
+            "--expect-id",
+            snapshot_id,
+            "--section-id",
+            section_id,
+            *extra_flags,
+        )
+        assert saved.returncode == 0 and saved.stderr == b"", saved.stderr
+        assert saved.stdout == direct.stdout
+        if "--text" in extra_flags:
+            assert direct.stdout.count(b"\n") > 1
+        else:
+            assert direct.stdout.count(b"\n") == 1
+        body = json.loads(direct.stdout)
+        assert body["result"]["projection"] == "text"
+        assert body["result"]["hunks"][0]["lines"][1]["text"] == expected_text
+
+    # Same-size altered patch fails closed on digest mismatch before decoding.
+    altered_bytes = patch_bytes.replace(b"-old\n", b"-OLD\n", 1)
+    assert len(altered_bytes) == len(patch_bytes)
+    altered_patch = tmp_path / "same_size_altered.patch"
+    altered_patch.write_bytes(altered_bytes)
+    altered = _run_cli(
+        "cli",
+        "lookup",
+        "--section-text",
+        "--file",
+        str(saved_moved),
+        "--verify-patch",
+        str(altered_patch),
+        "--expect-id",
+        snapshot_id,
+        "--section-id",
+        "1",
+    )
+    assert altered.returncode == 1 and altered.stdout == b""
+    assert b"Patch digest does not match" in altered.stderr
+
+
+def test_cli_section_text_rejection_matrix(tmp_path):
+    patch_path = tmp_path / "two.patch"
+    patch_path.write_bytes(
+        b"diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n"
+        b"diff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -1 +1 @@\n-c\n+d\n"
+    )
+    saved = tmp_path / "two.json"
+    idx = _run_cli(
+        "cli",
+        "index",
+        "--patch",
+        str(patch_path),
+        "--out",
+        str(saved),
+        "--paths",
+        "git",
+    )
+    assert idx.returncode == 0
+    snap_id = json.loads(idx.stdout)["result"]["snapshot_id"]
+
+    bad_invocations = [
+        # Missing --expect-id or --verify-patch.
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--section-id",
+            "1",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--file",
+            str(saved),
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+        ],
+        # Incompatible projections and selectors.
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--inventory",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--path",
+            "a.txt",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--bytes",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--check-sources",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--old-absent",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--new-file",
+            "unused",
+        ],
+        # Multiple distinct section IDs and unknown section ID.
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--section-id",
+            "2",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "99",
+        ],
+        # Encoding flags outside --section-text.
+        [
+            "cli",
+            "lookup",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--inventory",
+            "--content-encoding",
+            "cp1252",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--inventory",
+            "--old-encoding",
+            "cp1252",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--inventory",
+            "--new-encoding",
+            "utf-8",
+        ],
+        # Conflicting or unpaired encoding flags with --section-text.
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--content-encoding",
+            "cp1252",
+            "--old-encoding",
+            "cp1252",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--content-encoding",
+            "cp1252",
+            "--new-encoding",
+            "utf-8",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--old-encoding",
+            "cp1252",
+        ],
+        [
+            "cli",
+            "lookup",
+            "--section-text",
+            "--patch",
+            str(patch_path),
+            "--paths",
+            "git",
+            "--expect-id",
+            snap_id,
+            "--section-id",
+            "1",
+            "--new-encoding",
+            "utf-8",
+        ],
+    ]
+    for bad_codec in (
+        "utf-7",
+        "iso2022_jp",
+        "raw_unicode_escape",
+        "cp037",
+        "utf-16-le",
+    ):
+        bad_invocations.append(
+            [
+                "cli",
+                "lookup",
+                "--section-text",
+                "--patch",
+                str(patch_path),
+                "--paths",
+                "git",
+                "--expect-id",
+                snap_id,
+                "--section-id",
+                "1",
+                "--content-encoding",
+                bad_codec,
+            ]
+        )
+        bad_invocations.append(
+            [
+                "cli",
+                "lookup",
+                "--section-text",
+                "--patch",
+                str(patch_path),
+                "--paths",
+                "git",
+                "--expect-id",
+                snap_id,
+                "--section-id",
+                "1",
+                "--old-encoding",
+                bad_codec,
+                "--new-encoding",
+                "utf-8",
+            ]
+        )
+
     for args in bad_invocations:
         res = _run_cli(*args)
         assert res.returncode == 1 and res.stdout == b"", (

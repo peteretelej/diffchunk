@@ -1433,3 +1433,754 @@ def test_bytes_large_remainder_does_not_encode_full_section(tmp_path, run):
     assert frag["section_final"] is False
     decoded = base64.b64decode(frag["bytes_base64"], validate=True)
     assert decoded == big[: frag["byte_length"]]
+
+
+def _follow_section_text(run, patch, *flags, budget=20000):
+    pages = []
+    seen_tokens = set()
+    token = None
+    while True:
+        call_flags = [*flags, "--max-bytes", str(budget)]
+        if token is not None:
+            call_flags.extend(["--continuation", token])
+        page, raw = run(patch, *call_flags)
+        assert len(raw) <= budget
+        pages.append(page)
+        token = page["continuation"]
+        if page["delivery_complete"]:
+            assert token is None
+            return pages
+        assert token and token not in seen_tokens
+        seen_tokens.add(token)
+
+
+def _reassemble_section_text(pages, expected_snapshot_id, expected_decoding):
+    hunks = []
+    for page in pages:
+        assert page["projection"] == "text"
+        assert page["snapshot_id"] == expected_snapshot_id
+        assert page["patch_verified"] is True
+        assert page["decoding"] == expected_decoding
+        for hunk in page["hunks"]:
+            if hunk["line_offset"] == 0:
+                hunks.append({**hunk, "lines": list(hunk["lines"])})
+            else:
+                prev = hunks[-1]
+                assert not prev["hunk_final"]
+                assert prev["hunk_index"] == hunk["hunk_index"]
+                assert len(prev["lines"]) == hunk["line_offset"]
+                prev["lines"].extend(hunk["lines"])
+                prev["hunk_final"] = hunk["hunk_final"]
+    assert all(h["hunk_final"] is True for h in hunks)
+    return hunks
+
+
+def test_section_text_mixed_encoding_fixture_and_uniform_overrides(run):
+    patch = DATA / "mixed_encoding" / "mixed.patch"
+    raw_patch = patch.read_bytes()
+    inv, _ = run(patch, "--paths", "literal", "--inventory")
+    sid = inv["snapshot_id"]
+    assert [s["text_decodability"] for s in inv["sections"]] == [
+        "decodable",
+        "undecodable",
+        "undecodable",
+    ]
+
+    # Section 1 (UTF-8) decodes cleanly under default mode.
+    sec1, raw_out1 = run(
+        patch,
+        "--section-text",
+        "--paths",
+        "literal",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+    )
+    assert "\ufffd" not in raw_out1.decode("utf-8")
+    assert sec1["projection"] == "text"
+    assert sec1["decoding"] == {
+        "mode": "default",
+        "old_encoding": "utf-8",
+        "new_encoding": "utf-8",
+    }
+    assert sec1["section"]["text_decodability"] == "decodable"
+    assert sec1["delivery_complete"] is True and sec1["continuation"] is None
+    assert len(sec1["hunks"]) == 1
+    h1 = sec1["hunks"][0]
+    assert h1["hunk_index"] == 1 and h1["line_offset"] == 0 and h1["hunk_final"] is True
+    assert [
+        (
+            ln["operation"],
+            ln["old_line"],
+            ln["new_line"],
+            ln["status"],
+            ln["text"],
+            ln["reason"],
+        )
+        for ln in h1["lines"]
+    ] == [
+        ("remove", 1, None, "decoded", "old", None),
+        ("add", None, 1, "decoded", "café", None),
+    ]
+    for ln, expected_bytes in zip(h1["lines"], (b"old", "café".encode()), strict=True):
+        assert raw_patch[ln["span"]["start"] : ln["span"]["end"]] == expected_bytes
+        assert ln["terminator"] == "lf"
+        assert ln["no_newline_old"] is False and ln["no_newline_new"] is False
+
+    # Sections 2 and 3 flag non-UTF-8 added lines as undecodable with exact spans, zero U+FFFD.
+    for section_id, expected_added in (
+        (2, "“price €”".encode("cp1252")),
+        (3, "日本語".encode("shift_jis")),
+    ):
+        res, raw_out = run(
+            patch,
+            "--section-text",
+            "--paths",
+            "literal",
+            "--expect-id",
+            sid,
+            "--section-id",
+            str(section_id),
+        )
+        assert "\ufffd" not in raw_out.decode("utf-8")
+        assert res["section"]["text_decodability"] == "undecodable"
+        lines = res["hunks"][0]["lines"]
+        assert lines[0]["status"] == "decoded" and lines[0]["text"] == "old"
+        assert lines[1]["operation"] == "add"
+        assert lines[1]["old_line"] is None and lines[1]["new_line"] == 1
+        assert lines[1]["status"] == "undecodable"
+        assert lines[1]["text"] is None
+        assert lines[1]["reason"] == "undecodable_bytes"
+        assert (
+            raw_patch[lines[1]["span"]["start"] : lines[1]["span"]["end"]]
+            == expected_added
+        )
+
+    # Uniform --content-encoding decodes sections 2 and 3 while keeping section.text_decodability anchored.
+    sec2_cp, _ = run(
+        patch,
+        "--section-text",
+        "--paths",
+        "literal",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "2",
+        "--content-encoding",
+        "windows-1252",
+    )
+    assert sec2_cp["decoding"] == {
+        "mode": "uniform",
+        "old_encoding": "cp1252",
+        "new_encoding": "cp1252",
+    }
+    assert sec2_cp["section"]["text_decodability"] == "undecodable"
+    assert sec2_cp["hunks"][0]["lines"][1]["status"] == "decoded"
+    assert sec2_cp["hunks"][0]["lines"][1]["text"] == "“price €”"
+
+    sec3_sjis, _ = run(
+        patch,
+        "--section-text",
+        "--paths",
+        "literal",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "3",
+        "--content-encoding",
+        "shift_jis",
+    )
+    assert sec3_sjis["decoding"] == {
+        "mode": "uniform",
+        "old_encoding": "shift_jis",
+        "new_encoding": "shift_jis",
+    }
+    assert sec3_sjis["section"]["text_decodability"] == "undecodable"
+    assert sec3_sjis["hunks"][0]["lines"][1]["status"] == "decoded"
+    assert sec3_sjis["hunks"][0]["lines"][1]["text"] == "日本語"
+
+
+def test_section_text_split_encodings_and_context_ambiguity(tmp_path, run):
+    # cp1252 -> utf-8 with ASCII context, non-UTF-8 context, and old/new changes.
+    cp_to_utf8 = tmp_path / "cp_to_utf8.patch"
+    cp_to_utf8.write_bytes(
+        b"diff --git a/doc.txt b/doc.txt\n"
+        b"--- a/doc.txt\n+++ b/doc.txt\n"
+        b"@@ -1,3 +1,3 @@\n"
+        b" ascii context\n"
+        b"-" + "“price €”".encode("cp1252") + b"\n"
+        b"+" + "“price €”".encode() + b"\n"
+        b" \x93ctx\n"
+    )
+    inv, _ = run(cp_to_utf8, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+
+    split_utf8, _ = run(
+        cp_to_utf8,
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--old-encoding",
+        "cp1252",
+        "--new-encoding",
+        "utf-8",
+    )
+    assert split_utf8["decoding"] == {
+        "mode": "split",
+        "old_encoding": "cp1252",
+        "new_encoding": "utf-8",
+    }
+    lines = split_utf8["hunks"][0]["lines"]
+    assert [
+        (ln["operation"], ln["status"], ln["text"], ln["reason"]) for ln in lines
+    ] == [
+        ("context", "decoded", "ascii context", None),
+        ("remove", "decoded", "“price €”", None),
+        ("add", "decoded", "“price €”", None),
+        ("context", "undecodable", None, "undecodable_bytes"),
+    ]
+
+    # cp1252 vs iso8859-1 both strictly decode 0x93 to different code points -> ambiguous_context_encoding.
+    split_ambig, _ = run(
+        cp_to_utf8,
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        "--old-encoding",
+        "cp1252",
+        "--new-encoding",
+        "iso8859-1",
+    )
+    ambig_lines = split_ambig["hunks"][0]["lines"]
+    assert (
+        ambig_lines[0]["status"] == "decoded"
+        and ambig_lines[0]["text"] == "ascii context"
+    )
+    assert ambig_lines[3]["status"] == "undecodable"
+    assert ambig_lines[3]["text"] is None
+    assert ambig_lines[3]["reason"] == "ambiguous_context_encoding"
+
+    # shift_jis -> utf-8 split decoding.
+    sjis_to_utf8 = tmp_path / "sjis_to_utf8.patch"
+    sjis_to_utf8.write_bytes(
+        b"diff --git a/jp.txt b/jp.txt\n"
+        b"--- a/jp.txt\n+++ b/jp.txt\n"
+        b"@@ -1,3 +1,3 @@\n"
+        b" header\n"
+        b"-" + "日本語".encode("shift_jis") + b"\n"
+        b"+" + "日本語".encode() + b"\n"
+        b" " + "東京".encode("shift_jis") + b"\n"
+    )
+    sjis_inv, _ = run(sjis_to_utf8, "--paths", "git", "--inventory")
+    sjis_res, _ = run(
+        sjis_to_utf8,
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        sjis_inv["snapshot_id"],
+        "--section-id",
+        "1",
+        "--old-encoding",
+        "shift_jis",
+        "--new-encoding",
+        "utf-8",
+    )
+    assert [
+        (ln["operation"], ln["status"], ln["text"], ln["reason"])
+        for ln in sjis_res["hunks"][0]["lines"]
+    ] == [
+        ("context", "decoded", "header", None),
+        ("remove", "decoded", "日本語", None),
+        ("add", "decoded", "日本語", None),
+        ("context", "undecodable", None, "undecodable_bytes"),
+    ]
+
+
+def test_section_text_terminators_empty_spans_and_no_newline(tmp_path, run):
+    p1 = tmp_path / "annotated.patch"
+    p1_bytes = (
+        b"diff --git a/endings.txt b/endings.txt\n"
+        b"--- a/endings.txt\n+++ b/endings.txt\n"
+        b"@@ -1,4 +1,4 @@\n"
+        b" ctx_lf\n"
+        b"-rem_crlf\r\n"
+        b"+\n"
+        b" \n"
+        b"-old_no_nl\n"
+        b"\\ No newline at end of file\n"
+        b"+foo\r\n"
+        b"\\ No newline at end of file\n"
+    )
+    p1.write_bytes(p1_bytes)
+    inv1, _ = run(p1, "--paths", "git", "--inventory")
+    res1, _ = run(
+        p1,
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        inv1["snapshot_id"],
+        "--section-id",
+        "1",
+    )
+    lines1 = res1["hunks"][0]["lines"]
+    assert [
+        (
+            ln["operation"],
+            ln["old_line"],
+            ln["new_line"],
+            ln["text"],
+            ln["terminator"],
+            ln["no_newline_old"],
+            ln["no_newline_new"],
+        )
+        for ln in lines1
+    ] == [
+        ("context", 1, 1, "ctx_lf", "lf", False, False),
+        ("remove", 2, None, "rem_crlf", "crlf", False, False),
+        ("add", None, 2, "", "lf", False, False),
+        ("context", 3, 3, "", "lf", False, False),
+        ("remove", 4, None, "old_no_nl", "none", True, False),
+        ("add", None, 4, "foo\r", "none", False, True),
+    ]
+    assert lines1[2]["span"]["start"] == lines1[2]["span"]["end"]
+    assert lines1[3]["span"]["start"] == lines1[3]["span"]["end"]
+    assert (
+        p1_bytes[lines1[1]["span"]["start"] : lines1[1]["span"]["end"]] == b"rem_crlf"
+    )
+    assert p1_bytes[lines1[5]["span"]["start"] : lines1[5]["span"]["end"]] == b"foo\r"
+
+    p2 = tmp_path / "unterminated_eof.patch"
+    p2_bytes = (
+        b"diff --git a/eof.txt b/eof.txt\n"
+        b"--- a/eof.txt\n+++ b/eof.txt\n"
+        b"@@ -1 +1 @@\n"
+        b"-old\n"
+        b"+eof_no_nl"
+    )
+    p2.write_bytes(p2_bytes)
+    inv2, _ = run(p2, "--paths", "git", "--inventory")
+    res2, _ = run(
+        p2,
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        inv2["snapshot_id"],
+        "--section-id",
+        "1",
+    )
+    eof_line = res2["hunks"][0]["lines"][1]
+    assert eof_line["text"] == "eof_no_nl"
+    assert eof_line["terminator"] == "none"
+    assert eof_line["no_newline_old"] is False and eof_line["no_newline_new"] is False
+    assert p2_bytes[eof_line["span"]["start"] : eof_line["span"]["end"]] == b"eof_no_nl"
+
+
+@pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+def test_section_text_utf16_utf32_transport_and_override_rejection(
+    tmp_path, run, codec
+):
+    text_patch = (
+        "diff --git a/uni.txt b/uni.txt\n"
+        "--- a/uni.txt\n+++ b/uni.txt\n"
+        "@@ -1,2 +1,3 @@\n"
+        "-café\r\n"
+        "+\n"
+        "+日本語\n"
+        "-old\n"
+        "\\ No newline at end of file\n"
+        "+bar\r\n"
+        "\\ No newline at end of file\n"
+    )
+    raw = text_patch.encode(codec)
+    patch = tmp_path / f"{codec}.patch"
+    patch.write_bytes(raw)
+    inv, _ = run(patch, "--paths", "git", "--encoding", codec, "--inventory")
+    sid = inv["snapshot_id"]
+
+    res, _ = run(
+        patch,
+        "--section-text",
+        "--paths",
+        "git",
+        "--encoding",
+        codec,
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+    )
+    assert res["decoding"] == {
+        "mode": "default",
+        "old_encoding": codec,
+        "new_encoding": codec,
+    }
+    lines = res["hunks"][0]["lines"]
+    assert [
+        (ln["text"], ln["terminator"], ln["no_newline_old"], ln["no_newline_new"])
+        for ln in lines
+    ] == [
+        ("café", "crlf", False, False),
+        ("", "lf", False, False),
+        ("日本語", "lf", False, False),
+        ("old", "none", True, False),
+        ("bar\r", "none", False, True),
+    ]
+    assert lines[1]["span"]["start"] == lines[1]["span"]["end"]
+    assert (
+        raw[lines[0]["span"]["start"] : lines[0]["span"]["end"]].decode(codec) == "café"
+    )
+    assert (
+        raw[lines[2]["span"]["start"] : lines[2]["span"]["end"]].decode(codec)
+        == "日本語"
+    )
+    assert (
+        raw[lines[4]["span"]["start"] : lines[4]["span"]["end"]].decode(codec)
+        == "bar\r"
+    )
+
+    for extra in (
+        ("--content-encoding", "utf-8"),
+        ("--old-encoding", "utf-8", "--new-encoding", "utf-8"),
+    ):
+        run(
+            patch,
+            "--section-text",
+            "--paths",
+            "git",
+            "--encoding",
+            codec,
+            "--expect-id",
+            sid,
+            "--section-id",
+            "1",
+            *extra,
+            error="Per-section encoding overrides are not supported for UTF-16 or UTF-32 transport patches",
+        )
+
+
+def test_section_text_non_text_sections_and_programmatic_guards(tmp_path, run):
+    from dataclasses import replace
+
+    from src.comparison import EMPTY_BLOBS
+    from src.lookup import Selection, lookup_text, parse_provenance, read_evidence
+
+    empty_sha1 = EMPTY_BLOBS["sha1"]
+    patch = tmp_path / "non_text.patch"
+    patch.write_bytes(
+        (
+            "diff --git a/img.bin b/img.bin\nBinary files a/img.bin and b/img.bin differ\n"
+            "diff --git a/sub b/sub\nindex 1111111..2222222 160000\n--- a/sub\n+++ b/sub\n"
+            "@@ -1 +1 @@\n-Subproject commit 1111111\n+Subproject commit 2222222\n"
+            "diff --git a/unconf.txt b/unconf.txt\nnew file mode 100644\nindex 0000000..aaaaaaa\n"
+            f"diff --git a/empty_add.txt b/empty_add.txt\nnew file mode 100644\nindex {'0' * 40}..{empty_sha1}\n"
+            f"diff --git a/empty_del.txt b/empty_del.txt\ndeleted file mode 100644\nindex {empty_sha1}..{'0' * 40}\n"
+            "diff --git a/old.txt b/new.txt\nsimilarity index 100%\nrename from old.txt\nrename to new.txt\n"
+            "diff --git a/src.txt b/dst.txt\nsimilarity index 100%\ncopy from src.txt\ncopy to dst.txt\n"
+            "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n"
+        ).encode()
+    )
+    inv, _ = run(patch, "--paths", "git", "--git-object-format", "sha1", "--inventory")
+    sid = inv["snapshot_id"]
+    assert len(inv["sections"]) == 8
+
+    for section_id in range(1, 9):
+        res, raw_out = run(
+            patch,
+            "--section-text",
+            "--paths",
+            "git",
+            "--git-object-format",
+            "sha1",
+            "--expect-id",
+            sid,
+            "--section-id",
+            str(section_id),
+        )
+        assert res["section"]["text_decodability"] == "not_applicable"
+        assert res["hunks"] == []
+        assert res["delivery_complete"] is True
+        assert res["continuation"] is None
+        assert b"Subproject commit" not in raw_out
+
+        run(
+            patch,
+            "--section-text",
+            "--paths",
+            "git",
+            "--git-object-format",
+            "sha1",
+            "--expect-id",
+            sid,
+            "--section-id",
+            str(section_id),
+            "--continuation",
+            "invalid.token",
+            error="Invalid continuation",
+        )
+
+    # Programmatic fail-closed guards on direct lookup_text callers bypassing normalize_selection.
+    text_patch = tmp_path / "one.patch"
+    text_patch.write_bytes(section("a.txt").encode())
+    verified = read_evidence(
+        str(text_patch),
+        "auto",
+        "git",
+        "unknown",
+        parse_provenance(None, None, None, None),
+    )
+    snap_id = verified.comparison.snapshot_id
+
+    def enc(d: dict) -> bytes:
+        return json.dumps(d).encode() + b"\n"
+
+    with pytest.raises(ValueError, match="Unknown section ID"):
+        lookup_text(
+            verified,
+            Selection(False, (), (True,)),  # type: ignore[arg-type]
+            response_version=1,
+            text=False,
+            max_bytes=20000,
+            continuation=None,
+            encode_response=enc,
+            expected_id=snap_id,
+        )
+
+    assert verified.evidence is not None
+    bad_len_verified = replace(verified, evidence=replace(verified.evidence, hunks=()))
+    with pytest.raises(
+        ValueError, match="Comparison evidence hunks do not match sections"
+    ):
+        lookup_text(
+            bad_len_verified,
+            Selection(False, (), (1,)),
+            response_version=1,
+            text=False,
+            max_bytes=20000,
+            continuation=None,
+            encode_response=enc,
+            expected_id=snap_id,
+        )
+
+    missing_hunk_verified = replace(
+        verified, evidence=replace(verified.evidence, hunks=((),))
+    )
+    with pytest.raises(ValueError, match="Missing hunk evidence for section"):
+        lookup_text(
+            missing_hunk_verified,
+            Selection(False, (), (1,)),
+            response_version=1,
+            text=False,
+            max_bytes=20000,
+            continuation=None,
+            encode_response=enc,
+            expected_id=snap_id,
+        )
+
+
+@pytest.mark.parametrize("text", [False, True])
+def test_section_text_pagination_reassembly_and_cursor_binding(tmp_path, run, text):
+    from dataclasses import asdict
+
+    from src.lookup import Selection, _digest, parse_provenance, read_evidence
+
+    hunks_bytes = b"".join(
+        f"@@ -{i * 10},2 +{i * 10},2 @@\n".encode()
+        + f" context line {i}\n".encode()
+        + f"-old line {i} ".encode()
+        + b"\x93price \x80\x94\n"
+        + f"+new line {i} café\n".encode()
+        for i in range(1, 7)
+    )
+    sec1 = (
+        b"diff --git a/multi.txt b/multi.txt\n--- a/multi.txt\n+++ b/multi.txt\n"
+        + hunks_bytes
+    )
+    sec2 = section("other.txt").encode()
+    patch = tmp_path / "paged_text.patch"
+    patch.write_bytes(sec1 + sec2)
+
+    inv, _ = run(patch, "--paths", "git", "--inventory")
+    sid = inv["snapshot_id"]
+    base_flags = [
+        "--section-text",
+        "--paths",
+        "git",
+        "--expect-id",
+        sid,
+        "--section-id",
+        "1",
+        *(("--text",) if text else ()),
+    ]
+
+    complete, complete_raw = run(patch, *base_flags, "--max-bytes", "200000")
+    assert complete["delivery_complete"] is True
+    assert len(complete["hunks"]) == 6
+    assert (
+        run(patch, *base_flags, "--max-bytes", str(len(complete_raw)))[1]
+        == complete_raw
+    )
+    # Exact boundary below complete size triggers pagination cleanly (final-page tokenless fit).
+    split_first, split_raw = run(
+        patch, *base_flags, "--max-bytes", str(len(complete_raw) - 1)
+    )
+    assert len(split_raw) <= len(complete_raw) - 1
+    assert split_first["delivery_complete"] is False and split_first["continuation"]
+    split_last, _ = run(
+        patch,
+        *base_flags,
+        "--max-bytes",
+        str(len(complete_raw) - 1),
+        "--continuation",
+        split_first["continuation"],
+    )
+    assert (
+        split_last["delivery_complete"] is True and split_last["continuation"] is None
+    )
+    assert (
+        _reassemble_section_text([split_first, split_last], sid, complete["decoding"])
+        == complete["hunks"]
+    )
+
+    budget = 3400 if text else 1750
+    pages = _follow_section_text(run, patch, *base_flags, budget=budget)
+    assert len(pages) >= 3
+    assert any(not hunk["hunk_final"] for page in pages[:-1] for hunk in page["hunks"])
+    reassembled = _reassemble_section_text(pages, sid, complete["decoding"])
+    assert reassembled == complete["hunks"]
+    run(patch, *base_flags, "--max-bytes", "100", error="Byte budget")
+
+    token = pages[0]["continuation"]
+    assert token
+
+    # Changing any query parameter invalidates the continuation.
+    for changed in [
+        [*base_flags, "--content-encoding", "cp1252", "--max-bytes", str(budget)],
+        [
+            *base_flags,
+            "--old-encoding",
+            "cp1252",
+            "--new-encoding",
+            "utf-8",
+            "--max-bytes",
+            str(budget),
+        ],
+        [
+            "--section-text",
+            "--paths",
+            "git",
+            "--expect-id",
+            sid,
+            "--section-id",
+            "2",
+            *(("--text",) if text else ()),
+            "--max-bytes",
+            str(budget),
+        ],
+        [*base_flags, "--max-bytes", str(budget + 1)],
+        [
+            "--section-text",
+            "--paths",
+            "git",
+            "--expect-id",
+            sid,
+            "--section-id",
+            "1",
+            *([] if text else ["--text"]),
+            "--max-bytes",
+            str(budget),
+        ],
+    ]:
+        run(patch, *changed, "--continuation", token, error="Invalid continuation")
+
+    # Retired CURSOR_VERSION=1 and invalid positions fail closed.
+    encoded, _ = token.split(".")
+    cursor = json.loads(base64.urlsafe_b64decode(encoded))
+    assert cursor[0] == 2
+    for ver, pos in (
+        (1, cursor[2]),
+        (2, 0),
+        (2, 18),
+        (2, 999),
+        (2, True),
+        (2, 1.5),
+    ):
+        data = json.dumps([ver, cursor[1], pos], separators=(",", ":")).encode()
+        bad = (
+            base64.urlsafe_b64encode(data).decode()
+            + "."
+            + hashlib.sha256(data).hexdigest()
+        )
+        run(
+            patch,
+            *base_flags,
+            "--max-bytes",
+            str(budget),
+            "--continuation",
+            bad,
+            error="Invalid continuation",
+        )
+
+    # Forged CURSOR_VERSION=2 token whose binding hashed parser_compatibility=2 fails closed.
+    verified = read_evidence(
+        str(patch), "auto", "git", "unknown", parse_provenance(None, None, None, None)
+    )
+    forged_binding = _digest(
+        {
+            "binding_version": 2,
+            "operation": "lookup",
+            "projection": "text",
+            "response_version": 1,
+            "parser_compatibility": 2,
+            "snapshot_id": sid,
+            "settings": asdict(verified.comparison.facts.settings),
+            "selection": asdict(Selection(False, (), (1,))),
+            "expected_id": sid,
+            "patch_verified": True,
+            "text": text,
+            "max_bytes": budget,
+            "decoding": complete["decoding"],
+        }
+    )
+    forged_data = json.dumps(
+        [2, forged_binding, cursor[2]], separators=(",", ":")
+    ).encode()
+    forged_token = (
+        base64.urlsafe_b64encode(forged_data).decode()
+        + "."
+        + hashlib.sha256(forged_data).hexdigest()
+    )
+    run(
+        patch,
+        *base_flags,
+        "--max-bytes",
+        str(budget),
+        "--continuation",
+        forged_token,
+        error="Invalid continuation",
+    )
+
+    # Mutating patch bytes fails closed before continuation reuse.
+    patch.write_bytes(
+        patch.read_bytes().replace(b"context line 1", b"CONTEXT LINE 1", 1)
+    )
+    run(
+        patch,
+        *base_flags,
+        "--max-bytes",
+        str(budget),
+        "--continuation",
+        token,
+        error="Expected snapshot ID",
+    )

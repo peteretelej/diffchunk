@@ -8,16 +8,23 @@ import stat
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Literal
 
 from .agreement import check_section_agreement, read_supplied_side
 from .comparison import (
+    SUPPORTED_CODECS,
+    TRANSPORT_CODECS,
     ComparisonEvidence,
     EvidenceFacts,
+    EvidenceSettings,
     GitObjectFormat,
+    Operation,
     PathSemantics,
     SectionEvidence,
+    Terminator,
+    event_content_span,
     extract_evidence,
+    resolve_content_codec,
 )
 
 IDENTITY_VERSION = 2
@@ -163,13 +170,19 @@ def normalize_selection(
     *,
     bytes_projection: bool = False,
     agreement_projection: bool = False,
+    text_projection: bool = False,
 ) -> Selection:
-    if bytes_projection and agreement_projection:
-        raise ValueError("Cannot select both --bytes and --check-sources")
+    if sum((bytes_projection, agreement_projection, text_projection)) > 1:
+        raise ValueError("Cannot combine --bytes, --check-sources, and --section-text")
     if agreement_projection:
         if inventory or paths or not section_ids:
             raise ValueError(
                 "--check-sources requires exactly one distinct --section-id and cannot be combined with --inventory or --path"
+            )
+    elif text_projection:
+        if inventory or paths or not section_ids:
+            raise ValueError(
+                "--section-text requires exactly one distinct --section-id and cannot be combined with --inventory or --path"
             )
     elif bytes_projection:
         if inventory or paths or not section_ids:
@@ -185,6 +198,8 @@ def normalize_selection(
     unique_ids = tuple(dict.fromkeys(section_ids))
     if agreement_projection and len(unique_ids) != 1:
         raise ValueError("--check-sources requires exactly one distinct --section-id")
+    if text_projection and len(unique_ids) != 1:
+        raise ValueError("--section-text requires exactly one distinct --section-id")
     return Selection(inventory, tuple(dict.fromkeys(paths)), unique_ids)
 
 
@@ -389,23 +404,25 @@ def _query_binding(
     max_bytes: int,
     patch_verified: bool,
     expected_id: str | None,
+    decoding: dict[str, str] | None = None,
 ) -> str:
-    return _digest(
-        {
-            "binding_version": CURSOR_VERSION,
-            "operation": operation,
-            "projection": projection,
-            "response_version": response_version,
-            "parser_compatibility": comparison.facts.parser_compatibility,
-            "snapshot_id": comparison.snapshot_id,
-            "settings": asdict(comparison.facts.settings),
-            "selection": asdict(selection),
-            "expected_id": expected_id,
-            "patch_verified": patch_verified,
-            "text": text,
-            "max_bytes": max_bytes,
-        }
-    )
+    payload: dict[str, Any] = {
+        "binding_version": CURSOR_VERSION,
+        "operation": operation,
+        "projection": projection,
+        "response_version": response_version,
+        "parser_compatibility": comparison.facts.parser_compatibility,
+        "snapshot_id": comparison.snapshot_id,
+        "settings": asdict(comparison.facts.settings),
+        "selection": asdict(selection),
+        "expected_id": expected_id,
+        "patch_verified": patch_verified,
+        "text": text,
+        "max_bytes": max_bytes,
+    }
+    if decoding is not None:
+        payload["decoding"] = decoding
+    return _digest(payload)
 
 
 def _response_envelope(verified: VerifiedEvidence, projection: str) -> dict[str, Any]:
@@ -861,3 +878,232 @@ def lookup_agreement(
             "Byte budget cannot fit the source agreement response; increase --max-bytes"
         )
     return output
+
+
+def resolve_text_decoding(
+    settings: EvidenceSettings,
+    *,
+    content_encoding: str | None = None,
+    old_encoding: str | None = None,
+    new_encoding: str | None = None,
+) -> dict[str, str]:
+    """Resolve strict read-time decoding settings for the text projection."""
+    if content_encoding is not None and (
+        old_encoding is not None or new_encoding is not None
+    ):
+        raise ValueError(
+            "Cannot combine --content-encoding with --old-encoding or --new-encoding"
+        )
+    if (old_encoding is None) != (new_encoding is None):
+        raise ValueError(
+            "--old-encoding and --new-encoding must be supplied together; use --content-encoding for a single section encoding"
+        )
+    has_override = content_encoding is not None or old_encoding is not None
+    if has_override and settings.encoding in TRANSPORT_CODECS:
+        raise ValueError(
+            "Per-section encoding overrides are not supported for UTF-16 or UTF-32 transport patches"
+        )
+    if content_encoding is not None:
+        codec = resolve_content_codec(content_encoding)
+        return {"mode": "uniform", "old_encoding": codec, "new_encoding": codec}
+    if old_encoding is not None and new_encoding is not None:
+        old_codec = resolve_content_codec(old_encoding)
+        new_codec = resolve_content_codec(new_encoding)
+        return {
+            "mode": "split",
+            "old_encoding": old_codec,
+            "new_encoding": new_codec,
+        }
+    return {
+        "mode": "default",
+        "old_encoding": settings.encoding,
+        "new_encoding": settings.encoding,
+    }
+
+
+def _decode_hunk_line(
+    raw: bytes,
+    operation: Operation,
+    decoding: dict[str, str],
+) -> tuple[Literal["decoded", "undecodable"], str | None, str | None]:
+    if operation == "remove":
+        try:
+            return "decoded", raw.decode(decoding["old_encoding"]), None
+        except UnicodeDecodeError:
+            return "undecodable", None, "undecodable_bytes"
+    if operation == "add":
+        try:
+            return "decoded", raw.decode(decoding["new_encoding"]), None
+        except UnicodeDecodeError:
+            return "undecodable", None, "undecodable_bytes"
+    if decoding["old_encoding"] == decoding["new_encoding"]:
+        try:
+            return "decoded", raw.decode(decoding["old_encoding"]), None
+        except UnicodeDecodeError:
+            return "undecodable", None, "undecodable_bytes"
+    try:
+        old_text = raw.decode(decoding["old_encoding"])
+        new_text = raw.decode(decoding["new_encoding"])
+    except UnicodeDecodeError:
+        return "undecodable", None, "undecodable_bytes"
+    if old_text != new_text:
+        return "undecodable", None, "ambiguous_context_encoding"
+    return "decoded", old_text, None
+
+
+def lookup_text(
+    verified: VerifiedEvidence,
+    selection: Selection,
+    *,
+    content_encoding: str | None = None,
+    old_encoding: str | None = None,
+    new_encoding: str | None = None,
+    operation: str = "lookup",
+    response_version: int,
+    text: bool,
+    max_bytes: int,
+    continuation: str | None,
+    encode_response: Callable[[dict[str, Any]], bytes],
+    expected_id: str | None = None,
+) -> bytes:
+    """Deliver bounded strictly decoded hunk text for one verified section."""
+    if type(max_bytes) is not int or max_bytes < 1:
+        raise ValueError("max_bytes must be a positive integer")
+    if selection.inventory or selection.paths or len(selection.section_ids) != 1:
+        raise ValueError(
+            "--section-text requires exactly one distinct --section-id and cannot be combined with --inventory or --path"
+        )
+
+    patch_bytes, evidence = _require_verified_body(
+        verified, expected_id, "section text projection"
+    )
+    comparison = verified.comparison
+    facts = comparison.facts
+    decoding = resolve_text_decoding(
+        facts.settings,
+        content_encoding=content_encoding,
+        old_encoding=old_encoding,
+        new_encoding=new_encoding,
+    )
+    section_id = selection.section_ids[0]
+    if type(section_id) is not int or not 1 <= section_id <= len(facts.sections):
+        raise ValueError(f"Unknown section ID: {section_id}")
+    if len(evidence.hunks) != len(facts.sections):
+        raise ValueError("Comparison evidence hunks do not match sections")
+
+    section = facts.sections[section_id - 1]
+    section_hunks = evidence.hunks[section_id - 1]
+    units: list[tuple[int, int, dict[str, Any]]] = []
+    if (
+        section.coordinate_status != "unavailable"
+        and section.text_decodability != "not_applicable"
+    ):
+        if section.edits and not section_hunks:
+            raise ValueError("Missing hunk evidence for section")
+        width = SUPPORTED_CODECS[facts.settings.encoding][0]
+        for hunk_idx, hunk in enumerate(section_hunks):
+            old_line = hunk.old_start
+            new_line = hunk.new_start
+            for line_idx, event in enumerate(hunk.events):
+                if event.operation == "context":
+                    cur_old: int | None = old_line
+                    cur_new: int | None = new_line
+                    old_line += 1
+                    new_line += 1
+                elif event.operation == "remove":
+                    cur_old, cur_new = old_line, None
+                    old_line += 1
+                else:
+                    cur_old, cur_new = None, new_line
+                    new_line += 1
+                span = event_content_span(event, width)
+                raw = patch_bytes[span.start : span.end]
+                source_terminator: Terminator = (
+                    "none"
+                    if (event.no_newline_old or event.no_newline_new)
+                    else event.terminator
+                )
+                status, decoded_text, reason = _decode_hunk_line(
+                    raw, event.operation, decoding
+                )
+                units.append(
+                    (
+                        hunk_idx,
+                        line_idx,
+                        {
+                            "operation": event.operation,
+                            "old_line": cur_old,
+                            "new_line": cur_new,
+                            "status": status,
+                            "text": decoded_text,
+                            "reason": reason,
+                            "span": {"start": span.start, "end": span.end},
+                            "terminator": source_terminator,
+                            "no_newline_old": event.no_newline_old,
+                            "no_newline_new": event.no_newline_new,
+                        },
+                    )
+                )
+
+    binding = _query_binding(
+        comparison,
+        selection,
+        operation=operation,
+        projection="text",
+        response_version=response_version,
+        text=text,
+        max_bytes=max_bytes,
+        patch_verified=verified.patch_verified,
+        expected_id=expected_id,
+        decoding=decoding,
+    )
+    start = (
+        0
+        if continuation is None
+        else _decode_unit_cursor(continuation, binding, len(units))
+    )
+    common = {
+        **_response_envelope(verified, "text"),
+        "section": _section_metadata(section),
+        "decoding": decoding,
+    }
+
+    def render(end: int) -> bytes:
+        page_hunks: list[dict[str, Any]] = []
+        current_hunk_idx = -1
+        for hunk_idx, line_idx, line_record in units[start:end]:
+            hunk = section_hunks[hunk_idx]
+            if hunk_idx != current_hunk_idx:
+                current_hunk_idx = hunk_idx
+                page_hunks.append(
+                    {
+                        "hunk_index": hunk_idx + 1,
+                        "old_start": hunk.old_start,
+                        "old_count": hunk.old_count,
+                        "new_start": hunk.new_start,
+                        "new_count": hunk.new_count,
+                        "line_offset": line_idx,
+                        "hunk_final": line_idx + 1 == len(hunk.events),
+                        "lines": [line_record],
+                    }
+                )
+            else:
+                page_hunks[-1]["lines"].append(line_record)
+                page_hunks[-1]["hunk_final"] = line_idx + 1 == len(hunk.events)
+        complete = end == len(units)
+        return encode_response(
+            {
+                **common,
+                "hunks": page_hunks,
+                "delivery_complete": complete,
+                "continuation": None if complete else _encode_cursor(binding, end),
+            }
+        )
+
+    return _paginate_units(
+        start,
+        len(units),
+        max_bytes,
+        lambda pos: len(_encode_cursor(binding, pos)),
+        render,
+    )

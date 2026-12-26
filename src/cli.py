@@ -7,13 +7,14 @@ import sys
 from importlib.metadata import version
 from typing import Any
 
-from .comparison import PARSER_COMPATIBILITY
+from .comparison import ASCII_SUPERSET_CODECS, PARSER_COMPATIBILITY, SUPPORTED_CODECS
 from .index import FORMAT_VERSION, inspect_saved, publish, read_saved
 from .lookup import (
     VerifiedEvidence,
     lookup,
     lookup_agreement,
     lookup_bytes,
+    lookup_text,
     normalize_selection,
     parse_provenance,
     read_evidence,
@@ -24,7 +25,7 @@ from .tools import DiffChunkTools, resolve_load_options
 RESPONSE_VERSION = 1
 _PATH_SEMANTICS = ("git", "literal", "unknown")
 _GIT_OBJECT_FORMATS = ("sha1", "sha256", "unknown")
-_PROJECTIONS = ("inventory", "detail", "bytes", "agreement")
+_PROJECTIONS = ("inventory", "detail", "bytes", "agreement", "text")
 _PREPARATION_FIELDS = (
     "encoding",
     "repository",
@@ -42,7 +43,7 @@ _OPERATIONS = {
     "find": "Find chunks containing matching file paths",
     "file": "Retrieve the complete diff for one matching file",
     "files": "Retrieve complete diffs for matching files within a byte budget",
-    "lookup": "Query exact source coordinates, original bytes, and source agreement",
+    "lookup": "Query exact source coordinates, original bytes, decoded text, and source agreement",
     "index": "Prepare a new metadata-only comparison file",
 }
 
@@ -174,6 +175,23 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check one section against caller-supplied complete source sides",
     )
+    lookup_command.add_argument(
+        "--section-text",
+        action="store_true",
+        help="Deliver bounded strictly decoded hunk text for one section ID",
+    )
+    lookup_command.add_argument(
+        "--content-encoding",
+        help="Decode all hunk lines in the selected section with one ASCII-superset codec",
+    )
+    lookup_command.add_argument(
+        "--old-encoding",
+        help="Decode old-side lines in the selected section with this ASCII-superset codec (requires --new-encoding)",
+    )
+    lookup_command.add_argument(
+        "--new-encoding",
+        help="Decode new-side lines in the selected section with this ASCII-superset codec (requires --old-encoding)",
+    )
     old_source = lookup_command.add_mutually_exclusive_group()
     old_source.add_argument("--old-file", help="Caller-supplied complete old source")
     old_source.add_argument(
@@ -258,6 +276,8 @@ def _info() -> dict[str, Any]:
         "path_semantics": list(_PATH_SEMANTICS),
         "git_object_formats": list(_GIT_OBJECT_FORMATS),
         "projections": list(_PROJECTIONS),
+        "encodings": sorted(SUPPORTED_CODECS),
+        "content_encodings": sorted(ASCII_SUPERSET_CODECS),
     }
 
 
@@ -305,13 +325,27 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
         raise ValueError(
             "--old-file, --old-absent, --new-file, and --new-absent require --check-sources"
         )
-    if args.check_sources and args.bytes:
-        raise ValueError("--check-sources cannot be combined with --bytes")
+    has_text_encoding_flags = (
+        args.content_encoding is not None
+        or args.old_encoding is not None
+        or args.new_encoding is not None
+    )
+    if has_text_encoding_flags and not args.section_text:
+        raise ValueError(
+            "--content-encoding, --old-encoding, and --new-encoding require --section-text"
+        )
+    if sum((args.bytes, args.check_sources, args.section_text)) > 1:
+        raise ValueError("Cannot combine --bytes, --check-sources, and --section-text")
     if args.check_sources and args.continuation is not None:
         raise ValueError("--check-sources does not accept --continuation")
 
-    require_body = args.bytes or args.check_sources
-    body_flag = "--check-sources" if args.check_sources else "--bytes"
+    require_body = args.bytes or args.check_sources or args.section_text
+    if args.check_sources:
+        body_flag = "--check-sources"
+    elif args.section_text:
+        body_flag = "--section-text"
+    else:
+        body_flag = "--bytes"
 
     if args.file is None:
         if args.verify_patch is not None:
@@ -334,6 +368,7 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
         args.section_id,
         bytes_projection=args.bytes,
         agreement_projection=args.check_sources,
+        text_projection=args.section_text,
     )
     verified = (
         _prepare(args, expected_id=args.expect_id)
@@ -357,6 +392,21 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
             old_absent=args.old_absent,
             new_file=args.new_file,
             new_absent=args.new_absent,
+            max_bytes=args.max_bytes,
+            continuation=args.continuation,
+            encode_response=encode,
+            expected_id=args.expect_id,
+        )
+    if args.section_text:
+        return lookup_text(
+            verified,
+            selection,
+            content_encoding=args.content_encoding,
+            old_encoding=args.old_encoding,
+            new_encoding=args.new_encoding,
+            operation=args.operation,
+            response_version=RESPONSE_VERSION,
+            text=args.text,
             max_bytes=args.max_bytes,
             continuation=args.continuation,
             encode_response=encode,
