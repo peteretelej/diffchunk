@@ -1,6 +1,6 @@
 # Lookup reference
 
-Use `lookup` to get original patch sections, exact changed line ranges, bounded original section bytes and source-side agreement checks.
+Use `lookup` to get original patch sections, exact changed line ranges, bounded original section bytes, strictly decoded section text and source-side agreement checks.
 Chunk filters, context settings and chunk numbers have no effect here.
 
 ## Select sections
@@ -17,6 +17,7 @@ Choose one source and one projection.
 | `--inventory` | All sections in patch order without edit blocks (`projection: "inventory"`) |
 | `--path NAME`, `--section-id N` or both | Details and edit blocks for sections matching any selector (`projection: "detail"`) |
 | `--bytes --section-id N ...` | Bounded Base64 fragments of original patch bytes (`projection: "bytes"`) |
+| `--section-text --section-id N` | Bounded strictly decoded hunk lines for one section (`projection: "text"`) |
 | `--check-sources --section-id N` | Transformation and Git blob checks against caller-supplied sides (`projection: "agreement"`) |
 
 ```sh
@@ -28,6 +29,9 @@ diffchunk-mcp cli lookup --patch changes.diff --paths git --path old.py --path n
 
 # Deliver bounded original section bytes
 diffchunk-mcp cli lookup --bytes --patch changes.diff --paths git --expect-id SNAPSHOT_ID --section-id 1 --max-bytes 20000
+
+# Strictly decode hunk text for one section (with optional per-section encoding override)
+diffchunk-mcp cli lookup --section-text --patch changes.diff --paths git --expect-id SNAPSHOT_ID --section-id 1 --content-encoding cp1252
 
 # Check one section against explicit caller-supplied source files
 diffchunk-mcp cli lookup --check-sources --patch changes.diff --paths git --git-object-format sha1 \
@@ -69,6 +73,7 @@ Each entry in `result.sections` (for `inventory` and `detail`) describes one pat
 | `binary` | Whether binary content changed |
 | `old_label`, `new_label` | Classified Git object labels (`raw`, `status`, `algorithm`, `reason`), or null |
 | `coordinate_status`, `reason` | `available` with a null reason, or `unavailable` with the cause (`binary`, `unsupported_gitlink`, `unconfirmed_empty_file`) |
+| `text_decodability` | `decodable`, `undecodable` or `not_applicable` under the comparison's preparation `settings.encoding` |
 | `edits` | Detail only. Ordered edit blocks, `[]` for zero edits, or null for unavailable coordinates |
 | `edit_offset`, `section_final` | Detail only. Index of the first edit on this page, starting at 0, and whether this section is finished |
 
@@ -125,7 +130,7 @@ If an item won't fit, increase the limit and restart from the first page.
 
 ## Bounded original section bytes
 
-`cli lookup --bytes` delivers only the exact original bytes of selected sections (`projection: "bytes"`), excluding unrequested bodies, BOMs, preambles, mail signatures and unassigned gaps. It requires `--expect-id`, one or more positive `--section-id` values, and original patch bytes on every call (direct `--patch` or saved `--file` plus `--verify-patch`). It rejects `--inventory`, `--path`, missing `--expect-id`, missing original bytes and saved preparation overrides.
+`cli lookup --bytes` delivers only the exact original bytes of selected sections (`projection: "bytes"`), excluding unrequested bodies, BOMs, preambles, mail signatures and unassigned gaps. It requires `--expect-id`, one or more positive `--section-id` values, and original patch bytes on every call (direct `--patch` or saved `--file` plus `--verify-patch`). It rejects `--inventory`, `--path`, `--check-sources`, `--section-text`, missing `--expect-id`, missing original bytes and saved preparation overrides.
 
 Duplicate `--section-id` values are deduplicated in first-occurrence order; matched sections are emitted in patch order, followed by `missing_section_ids` in normalized request order, then `omissions` and `gaps` in original order. Unsupported sections still deliver their exact original bytes along with their `kind`, `coordinate_status` and `reason`.
 
@@ -150,7 +155,7 @@ To reassemble sections safely across pages:
 
 ## Checking caller-supplied source sides
 
-`cli lookup --check-sources` evaluates one distinct `--section-id` (`projection: "agreement"`) against complete source files or absence assertions supplied explicitly by the caller. Like `--bytes`, it requires `--expect-id` and original patch bytes on every call (direct `--patch`, or saved `--file` plus `--verify-patch`, which replays extraction deterministically). Repeating the same positive `--section-id` normalizes to one selection. It rejects `--inventory`, `--path`, `--bytes`, `--continuation`, multiple distinct section IDs, unknown section IDs, wrong snapshot IDs and absent or altered patches before reading any supplied source.
+`cli lookup --check-sources` evaluates one distinct `--section-id` (`projection: "agreement"`) against complete source files or absence assertions supplied explicitly by the caller. Like `--bytes`, it requires `--expect-id` and original patch bytes on every call (direct `--patch`, or saved `--file` plus `--verify-patch`, which replays extraction deterministically). Repeating the same positive `--section-id` normalizes to one selection. It rejects `--inventory`, `--path`, `--bytes`, `--section-text`, `--continuation`, multiple distinct section IDs, unknown section IDs, wrong snapshot IDs and absent or altered patches before reading any supplied source.
 
 Supply each side independently with mutually exclusive `--old-file PATH` / `--old-absent` and `--new-file PATH` / `--new-absent`. Source options are rejected outside `--check-sources`. Diffchunk never derives a filesystem path from patch labels, fetches repository objects or discloses source text in responses or saved metadata. Each supplied side is reported under `sides.old` and `sides.new` with `status` (`present`, `absent` or `unavailable`), raw `byte_length`, `sha256` (for read regular files, including zero-byte files) and `reason` (`not_supplied`, `invalid_source_path`, `source_not_found`, `source_not_regular_file` or `source_unreadable` when unavailable).
 
@@ -169,13 +174,50 @@ The response is one atomic UTF-8 JSON object bounded by `--max-bytes` (including
 
 Git blob checks hash the exact raw bytes supplied by the caller. In repositories using Git clean/smudge filters, CRLF conversion (`autocrlf` / `text`) or `ident` expansion, working-tree bytes can differ from the filtered blob stored in Git's object database; supply the exact blob bytes (for example via `git cat-file blob`) when comparing against Git index labels. Diffchunk does not verify revision provenance, filesystem modes, clean/smudge filter configuration or whole-tree coverage; the caller remains responsible for trusted source acquisition and any conclusion about commits or trees.
 
+## Decoded section text
+
+`cli lookup --section-text` delivers bounded, strictly decoded hunk lines for one distinct `--section-id` (`projection: "text"`). Like `--bytes` and `--check-sources`, it requires `--expect-id` and original patch bytes on every call (direct `--patch`, or saved `--file` plus `--verify-patch`, which replays extraction deterministically). Repeating the same positive `--section-id` deduplicates to one selection. It rejects `--inventory`, `--path`, `--bytes`, `--check-sources`, multiple distinct section IDs, unknown section IDs, wrong snapshot IDs and absent or altered patches. Unlike inventory, detail and bytes responses, `--section-text` is scoped to one section and omits patch-wide `scope`, `omissions` and `gaps`.
+
+Choose how hunk bytes are decoded at read time (encoding override flags are rejected outside `--section-text` and on UTF-16/UTF-32 transport patches):
+
+- Default (no override): decodes all lines with the comparison's preparation `settings.encoding` (`decoding.mode: "default"`).
+- `--content-encoding NAME`: decodes all lines in the section with one curated ASCII-superset codec from `cli info`'s `content_encodings` (`decoding.mode: "uniform"`).
+- `--old-encoding OLD --new-encoding NEW`: paired override for sections that transcode between two ASCII-superset codecs (`decoding.mode: "split"`). Supplying only one side or combining either flag with `--content-encoding` fails.
+
+```sh
+# Decode a Windows-1252 section from a mixed-encoding saved comparison
+diffchunk-mcp cli lookup --section-text --file comparison.json --expect-id SNAPSHOT_ID \
+  --verify-patch changes.diff --section-id 2 --content-encoding cp1252
+
+# Decode a section whose old side is Windows-1252 and new side is UTF-8
+diffchunk-mcp cli lookup --section-text --patch changes.diff --paths git \
+  --expect-id SNAPSHOT_ID --section-id 3 --old-encoding cp1252 --new-encoding utf-8
+```
+
+Decoding is always strict and never substitutes replacement characters (`\ufffd`). Each entry in `result.hunks` reports `hunk_index` (one-based), `old_start`, `old_count`, `new_start`, `new_count` (where `old_start`/`new_start` on zero-count hunks are normalized 1-based insertion positions), `line_offset`, `hunk_final` and `lines`. Each entry in `lines` has:
+
+| Field | Meaning |
+| --- | --- |
+| `operation` | `context`, `remove` or `add` |
+| `old_line`, `new_line` | One-based line numbers on each side (`null` on the absent side for `add`/`remove`) |
+| `status` | `decoded` or `undecodable` under the active read-time `decoding` |
+| `text` | Decoded line string without line terminator, or `null` when `status` is `undecodable` |
+| `reason` | `null` when decoded, `undecodable_bytes` on strict decode failure, or `ambiguous_context_encoding` in `split` mode when old and new decodings of a context line differ |
+| `span` | Half-open raw content byte range `{"start": N, "end": M}` in the original patch (`start == end` for empty diff lines) |
+| `terminator` | Source-line terminator: `lf`, `crlf`, or `none` when a no-newline marker applies |
+| `no_newline_old`, `no_newline_new` | Booleans indicating whether a `\ No newline at end of file` marker applies to each side |
+
+`section.text_decodability` in the response always reflects the comparison's preparation `settings.encoding` regardless of read-time encoding overrides, while each line's `status` reflects the read-time `decoding`. For non-text sections (`coordinate_status: "unavailable"` or `text_decodability: "not_applicable"`, such as binary sections, `unsupported_gitlink`, `unconfirmed_empty_file`, or pure rename/copy/mode sections without hunks), `--section-text` returns `hunks: []` and `delivery_complete: true`.
+
+Responses are bounded by `--max-bytes` and split between whole hunk lines. Version 2 continuation tokens for `--section-text` bind `decoding` alongside the snapshot ID, settings, selection, verification state, text mode and byte budget; changing `--content-encoding`, `--old-encoding` or `--new-encoding` across pages invalidates the token.
+
 ## Comparison identity and encodings
 
 Both `index` and `lookup --patch` accept the following options. Saved queries use the stored values and reject preparation overrides.
 
 | Option | Meaning |
 | --- | --- |
-| `--encoding NAME` | Decode explicitly with a deterministic byte-offset codec (`utf-8`, `utf-8-sig`, `utf-16`, `utf-16-le`, `utf-16-be`, `utf-32`, `utf-32-le`, `utf-32-be`, `ascii`, `latin-1`/`iso8859-1`). Default `auto` selects UTF-32/UTF-16 from BOM or strict UTF-8 |
+| `--encoding NAME` | Decode explicitly with one of the 39 curated stateless codecs reported by `cli info` `encodings` (35 ASCII-superset codecs plus `utf-16`, `utf-16-le`, `utf-16-be`, `utf-32`, `utf-32-le`, `utf-32-be`, plus `utf-8-sig` and standard Python aliases). Default `auto` selects UTF-32/UTF-16 from BOM or parses raw patches byte-first in `utf-8` mode, accepting mixed-encoding hunk bodies and `@@` trailers while marking non-UTF-8 sections `text_decodability: "undecodable"` |
 | `--paths MODE` | Path interpretation: `git`, `literal` or `unknown` (default `unknown`) |
 | `--git-object-format FMT` | Declared Git object format: `sha1` or `sha256` (omitted records `unknown`) |
 | `--repository NAME` | Repository that produced the patch |
@@ -185,22 +227,22 @@ Both `index` and `lookup --patch` accept the following options. Saved queries us
 
 `settings` reports `encoding`, `decoding_policy`, `paths` and `git_object_format`.
 `provenance` records the other four values as supplied, with null for each missing value.
-Use strings for exact decimals if JSON numbers would lose precision. Invalid UTF-8 bytes or unsupported encodings fail decoding cleanly rather than guessing.
+Use strings for exact decimals if JSON numbers would lose precision. Explicit `--encoding` fails cleanly on invalid bytes for that codec, and unsupported encodings (including UTF-7) are rejected without heuristic guessing.
 
 - `patch_sha256` and `patch_length` identify the exact patch bytes. Direct lookup sets `patch_verified` to true and accepts `--expect-id` (rejecting `--verify-patch`).
-- `snapshot_id` covers patch bytes, effective settings, provenance, ordered sections and gaps. Moving a file leaves the ID unchanged.
-- `parser_compatibility` identifies the comparison parser version (currently `2`). See [installed capabilities](cli.md#capabilities).
+- `snapshot_id` covers patch bytes, effective settings, provenance, ordered sections (including `text_decodability`) and gaps. Moving a file leaves the ID unchanged.
+- `parser_compatibility` identifies the comparison parser version (currently `3`). See [installed capabilities](cli.md#capabilities).
 
 ## Saved results and format 1 retirement
 
-The `index` receipt contains `format`, `format_version` (`2`), `parser_compatibility` (`2`), `snapshot_id`, `patch_sha256`, `patch_length` and `counts` (`sections`, `edit_blocks`, `omissions`, `unresolved_sides`, `gaps`, `unassigned_gaps`).
+The `index` receipt contains `format`, `format_version` (`2`), `parser_compatibility` (`3`), `snapshot_id`, `patch_sha256`, `patch_length` and `counts` (`sections`, `edit_blocks`, `omissions`, `unresolved_sides`, `gaps`, `unassigned_gaps`).
 
-`info --file` adds `settings`, `provenance`, `scope`, `omissions_by_reason`, `gaps_by_kind` and `patch_verified`. Use `lookup --file` for sections, edits, bytes and source checks. Verification boundaries are distinct:
+`info --file` adds `settings`, `provenance`, `scope`, `omissions_by_reason`, `gaps_by_kind` and `patch_verified`. Use `lookup --file` for sections, edits, bytes, decoded section text and source checks. Verification boundaries are distinct:
 
 - Historical saved reads without `--verify-patch` inspect metadata without reading the original patch and report `patch_verified: false`.
 - Metadata-only `info --file F --verify-patch P` and `lookup --file F --verify-patch P` read and hash `P` once to verify raw length and SHA-256 only.
-- Body-dependent `lookup --bytes` and `lookup --check-sources` require `--expect-id` and original patch bytes on every call; saved reads verify the digest once on that single buffer, replay extraction deterministically with the recorded settings and reject any mismatch between stored and rederived facts before slicing or checking sources.
+- Body-dependent `lookup --bytes`, `lookup --section-text` and `lookup --check-sources` require `--expect-id` and original patch bytes on every call; saved reads verify the digest once on that single buffer, replay extraction deterministically with the recorded settings and reject any mismatch between stored and rederived facts before slicing, decoding or checking sources.
 
-**Format 1 retirement:** Format 1 saved comparisons and format 1 continuation tokens are retired. Opening a format 1 file fails with an error instructing you to regenerate a format 2 file from the original patch using `diffchunk-mcp cli index --patch <patch> --out <file>`, without modifying the input file. Diffchunk never migrates saved comparisons in place.
+**Format 1 retirement and stale `parser_compatibility: 2` files:** Format 1 saved comparisons, format 1 continuation tokens, and stale format 2 files created with `parser_compatibility: 2` are not accepted. Opening one fails with an error instructing you to regenerate a format 2 (`parser_compatibility: 3`) file from the original patch using `diffchunk-mcp cli index --patch <patch> --out <file>`, without modifying the input file. Diffchunk never migrates saved comparisons in place.
 
 Checksums and snapshot IDs detect accidental corruption and identity mismatches. Neither authenticates the file's author or verifies repository revisions.

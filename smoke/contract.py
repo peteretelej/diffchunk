@@ -87,6 +87,73 @@ LEGACY_FORMAT_1_SAVED = (
 )
 
 
+# Authentic format 2 (parser_compatibility 2) saved comparison produced by diffchunk 1.1.1.
+LEGACY_FORMAT_2_V2_PATCH = b"diff --git a/app.py b/app.py\n--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-old\n+new\n"
+LEGACY_FORMAT_2_V2_SNAPSHOT_ID = (
+    "ba1d4bce0974b1cca662ab45a384e9cee01bb2fc2d3f615f10c5690eb1f95660"
+)
+LEGACY_FORMAT_2_V2_SAVED = (
+    b'{"counts":{"edit_blocks":1,"gaps":0,"omissions":0,"sections":1,"unassigned_gaps":0,"unresolved_sides":0},'
+    b'"facts":{"gaps":[],"parser_compatibility":2,"patch_length":77,'
+    b'"patch_sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"sections":[{"binary":false,"coordinate_status":"available","edits":['
+    b'{"new":{"end_line":1,"start_line":1},"old":{"end_line":1,"start_line":1}}],'
+    b'"id":1,"kind":"modify","new":{"labels":[{"decoded":"b/app.py","raw":"b/app.py"}],'
+    b'"path":"app.py","present":true,"reason":null,"status":"resolved"},'
+    b'"new_label":null,"new_mode":null,'
+    b'"old":{"labels":[{"decoded":"a/app.py","raw":"a/app.py"}],'
+    b'"path":"app.py","present":true,"reason":null,"status":"resolved"},'
+    b'"old_label":null,"old_mode":null,"reason":null,'
+    b'"sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"span":{"end":77,"start":0}}],'
+    b'"settings":{"decoding_policy":"auto","encoding":"utf-8","git_object_format":"unknown","paths":"git"}},'
+    b'"format":"diffchunk-comparison","format_version":2,'
+    b'"integrity":"96ac9a0096be9db48512e0bca1cc0afb62f7ba19edee49d578a6d089c4badf6d",'
+    b'"parser_compatibility":2,"patch_length":77,'
+    b'"patch_sha256":"7e73f55e768e2ff0e72a114b4bb4c2cd2c18c68e03dc600c9f567b9792bd5656",'
+    b'"provenance":{"comparison_settings":null,"new_revision":"head111",'
+    b'"old_revision":"base111","repository":"example/v111"},'
+    b'"snapshot_id":"ba1d4bce0974b1cca662ab45a384e9cee01bb2fc2d3f615f10c5690eb1f95660"}'
+)
+
+# Inline copy of tests/test_data/mixed_encoding/ (UTF-8, Windows-1252, Shift-JIS) so
+# smoke/contract.py has zero runtime dependency on the source checkout.
+MIXED_PATCH = (
+    b"diff --git old/a.txt new/a.txt\n"
+    b"index 3367afdbbf91e638efe983616377c60477cc6612..572eb43fe8e34fb87d01c69e01151ff696022924 100644\n"
+    b"--- old/a.txt\n"
+    b"+++ new/a.txt\n"
+    b"@@ -1 +1 @@\n"
+    b"-old\n"
+    b"+caf\xc3\xa9\n"
+    b"diff --git old/b.txt new/b.txt\n"
+    b"index 3367afdbbf91e638efe983616377c60477cc6612..c8c22b19ddc598544c30f96e3eac334ba5e829c3 100644\n"
+    b"--- old/b.txt\n"
+    b"+++ new/b.txt\n"
+    b"@@ -1 +1 @@\n"
+    b"-old\n"
+    b"+\x93price \x80\x94\n"
+    b"diff --git old/c.txt new/c.txt\n"
+    b"index 3367afdbbf91e638efe983616377c60477cc6612..05009d66e4e68b57af9d5bc4cc77aad17ebd0bb7 100644\n"
+    b"--- old/c.txt\n"
+    b"+++ new/c.txt\n"
+    b"@@ -1 +1 @@\n"
+    b"-old\n"
+    b"+\x93\xfa\x96{\x8c\xea\n"
+)
+MIXED_PATCH_SHA256 = "3d5b6a4009932c76564baa3c2da026a55e1a71297eebfa2adc04105de13b517d"
+MIXED_OLD_SOURCES = {
+    "a.txt": b"old\n",
+    "b.txt": b"old\n",
+    "c.txt": b"old\n",
+}
+MIXED_NEW_SOURCES = {
+    "a.txt": b"caf\xc3\xa9\n",
+    "b.txt": b"\x93price \x80\x94\n",
+    "c.txt": b"\x93\xfa\x96{\x8c\xea\n",
+}
+
+
 def _git_blob_sha1(data):
     header = f"blob {len(data)}\0".encode("ascii")
     return hashlib.sha1(header + data).hexdigest()
@@ -201,7 +268,7 @@ def check_cli(launcher, directory):
     assert info["package_version"] == version("diffchunk"), info
     assert info["response_version"] == 1, info
     assert "evidence_version" not in info, info
-    assert info["parser_compatibility"] == 2, info
+    assert info["parser_compatibility"] == 3, info
     assert info["readable_formats"] == [2] and info["writable_formats"] == [2], info
     assert {
         "info",
@@ -216,9 +283,17 @@ def check_cli(launcher, directory):
     } <= set(info["operations"]), info
     assert {"git", "literal", "unknown"} <= set(info["path_semantics"]), info
     assert {"sha1", "sha256", "unknown"} <= set(info["git_object_formats"]), info
-    assert {"inventory", "detail", "bytes", "agreement"} <= set(info["projections"]), (
-        info
-    )
+    assert {"inventory", "detail", "bytes", "agreement", "text"} <= set(
+        info["projections"]
+    ), info
+    assert {"utf-8", "cp1252", "shift_jis", "utf-16-le", "utf-32-le"} <= set(
+        info["encodings"]
+    ), info
+    assert {"utf-8", "cp1252", "shift_jis"} <= set(info["content_encodings"]), info
+    assert (
+        "utf-16-le" not in info["content_encodings"]
+        and "utf-7" not in info["encodings"]
+    ), info
     print(
         "Candidate capabilities:"
         f" package={info['package_version']}"
@@ -280,7 +355,7 @@ def check_cli(launcher, directory):
 
     direct_inv = invoke("lookup", "--patch", patch, *git_prep, "--inventory")
     assert "evidence_version" not in direct_inv, direct_inv
-    assert direct_inv["parser_compatibility"] == 2, direct_inv
+    assert direct_inv["parser_compatibility"] == 3, direct_inv
     assert direct_inv["projection"] == "inventory", direct_inv
     assert direct_inv["patch_verified"] is True, direct_inv
     assert direct_inv["patch_length"] == len(EVIDENCE_PATCH), direct_inv
@@ -295,6 +370,8 @@ def check_cli(launcher, directory):
     }, direct_inv
     sec1, sec2 = direct_inv["sections"]
     assert sec1["id"] == 1 and sec2["id"] == 2, direct_inv["sections"]
+    assert sec1["text_decodability"] == "decodable", sec1
+    assert sec2["text_decodability"] == "decodable", sec2
     assert sec1["span"] == {"start": 0, "end": len(EVIDENCE_SECTION_1)}, sec1
     assert sec2["span"] == {
         "start": len(EVIDENCE_SECTION_1),
@@ -371,7 +448,7 @@ def check_cli(launcher, directory):
     assert receipt == {
         "format": "diffchunk-comparison",
         "format_version": 2,
-        "parser_compatibility": 2,
+        "parser_compatibility": 3,
         "snapshot_id": direct_inv["snapshot_id"],
         "patch_sha256": patch_sha256,
         "patch_length": len(EVIDENCE_PATCH),
@@ -537,6 +614,75 @@ def check_cli(launcher, directory):
         "reason": "blob_digest_mismatch",
     }, stale
 
+    # Multi-page --section-text pagination and continuation encoding-binding check.
+    full_text_raw, full_text = invoke_raw(
+        "lookup",
+        "--section-text",
+        *saved,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+    )
+    assert full_text["projection"] == "text", full_text
+    assert full_text["delivery_complete"] is True, full_text
+    text_max_bytes = len(full_text_raw) - 250
+    text_token = None
+    first_text_token = None
+    collected_lines = []
+    text_pages = 0
+    while True:
+        args = [
+            "--section-text",
+            *saved,
+            "--verify-patch",
+            patch,
+            "--section-id",
+            "1",
+            "--max-bytes",
+            str(text_max_bytes),
+        ]
+        if text_token is not None:
+            args.extend(["--continuation", text_token])
+        raw_text_page, text_page = invoke_raw("lookup", *args)
+        assert len(raw_text_page) <= text_max_bytes, (
+            len(raw_text_page),
+            text_max_bytes,
+        )
+        assert text_page["projection"] == "text", text_page
+        assert text_page["snapshot_id"] == receipt["snapshot_id"], text_page
+        text_pages += 1
+        for hunk in text_page["hunks"]:
+            assert hunk["line_offset"] == len(collected_lines), hunk
+            collected_lines.extend(hunk["lines"])
+        if text_page["delivery_complete"]:
+            assert text_page["continuation"] is None, text_page
+            break
+        assert (
+            isinstance(text_page["continuation"], str) and text_page["continuation"]
+        ), text_page
+        if first_text_token is None:
+            first_text_token = text_page["continuation"]
+        text_token = text_page["continuation"]
+    assert text_pages >= 2 and first_text_token is not None, text_pages
+    assert collected_lines == full_text["hunks"][0]["lines"], collected_lines
+    assert b"continuation" in invoke(
+        "lookup",
+        "--section-text",
+        *saved,
+        "--verify-patch",
+        patch,
+        "--section-id",
+        "1",
+        "--max-bytes",
+        str(text_max_bytes),
+        "--content-encoding",
+        "cp1252",
+        "--continuation",
+        first_text_token,
+        status=1,
+    )
+
     wrong_id = "0" * 64
     assert b"snapshot ID" in invoke(
         "info", "--file", moved, "--expect-id", wrong_id, status=1
@@ -677,7 +823,149 @@ def check_cli(launcher, directory):
         ):
             assert marker not in data, marker
 
-    # Authentic format 1 saved file is rejected with regeneration guidance without mutation.
+    # Mixed-encoding workflow (UTF-8, Windows-1252, Shift-JIS) with zero checkout dependency.
+    assert hashlib.sha256(MIXED_PATCH).hexdigest() == MIXED_PATCH_SHA256
+    mixed_patch = directory / "mixed.patch"
+    mixed_patch.write_bytes(MIXED_PATCH)
+    mixed_old_dir = directory / "mixed-old"
+    mixed_new_dir = directory / "mixed-new"
+    mixed_old_dir.mkdir()
+    mixed_new_dir.mkdir()
+    for name, content in MIXED_OLD_SOURCES.items():
+        (mixed_old_dir / name).write_bytes(content)
+    for name, content in MIXED_NEW_SOURCES.items():
+        (mixed_new_dir / name).write_bytes(content)
+
+    mixed_prep = ["--paths", "literal", "--git-object-format", "sha1"]
+    mixed_saved_file = directory / "mixed-comparison.json"
+    mixed_receipt = invoke(
+        "index", "--patch", mixed_patch, "--out", mixed_saved_file, *mixed_prep
+    )
+    assert mixed_receipt["parser_compatibility"] == 3, mixed_receipt
+    assert mixed_receipt["patch_sha256"] == MIXED_PATCH_SHA256, mixed_receipt
+    assert mixed_receipt["counts"]["sections"] == 3, mixed_receipt
+
+    mixed_saved = [
+        "--file",
+        mixed_saved_file,
+        "--expect-id",
+        mixed_receipt["snapshot_id"],
+    ]
+    mixed_direct_inv = invoke(
+        "lookup", "--patch", mixed_patch, *mixed_prep, "--inventory"
+    )
+    mixed_saved_inv = invoke(
+        "lookup", *mixed_saved, "--verify-patch", mixed_patch, "--inventory"
+    )
+    assert mixed_saved_inv == mixed_direct_inv, mixed_saved_inv
+    assert mixed_direct_inv["parser_compatibility"] == 3, mixed_direct_inv
+    assert [
+        (s["id"], s["kind"], s["old"]["path"], s["new"]["path"], s["text_decodability"])
+        for s in mixed_direct_inv["sections"]
+    ] == [
+        (1, "modify", "old/a.txt", "new/a.txt", "decodable"),
+        (2, "modify", "old/b.txt", "new/b.txt", "undecodable"),
+        (3, "modify", "old/c.txt", "new/c.txt", "undecodable"),
+    ], mixed_direct_inv["sections"]
+    mixed_saved_bytes = mixed_saved_file.read_bytes()
+    for body_marker in (b"caf\xc3\xa9", b"\x93price", b"\x93\xfa", b"@@ -1", b"-old"):
+        assert body_marker not in mixed_saved_bytes, body_marker
+
+    for section, filename in zip(
+        mixed_direct_inv["sections"], ("a.txt", "b.txt", "c.txt"), strict=True
+    ):
+        sid = str(section["id"])
+        expected_bytes = MIXED_PATCH[section["span"]["start"] : section["span"]["end"]]
+        bytes_res = invoke(
+            "lookup",
+            "--bytes",
+            *mixed_saved,
+            "--verify-patch",
+            mixed_patch,
+            "--section-id",
+            sid,
+        )
+        assert bytes_res["delivery_complete"] is True, bytes_res
+        (frag,) = bytes_res["sections"]
+        assert base64.b64decode(frag["bytes_base64"], validate=True) == expected_bytes
+        assert frag["sha256"] == section["sha256"], frag
+
+        agree = invoke(
+            "lookup",
+            "--check-sources",
+            *mixed_saved,
+            "--verify-patch",
+            mixed_patch,
+            "--section-id",
+            sid,
+            "--old-file",
+            mixed_old_dir / filename,
+            "--new-file",
+            mixed_new_dir / filename,
+        )
+        assert agree["transformation"] == {
+            "status": "agreement",
+            "reason": None,
+        }, agree
+        assert agree["git_blobs"]["old"]["status"] == "match", agree
+        assert agree["git_blobs"]["new"]["status"] == "match", agree
+
+    def check_section_text(section_id, *extra_args):
+        direct_raw, _ = invoke_raw(
+            "lookup",
+            "--section-text",
+            "--patch",
+            mixed_patch,
+            *mixed_prep,
+            "--expect-id",
+            mixed_receipt["snapshot_id"],
+            "--section-id",
+            str(section_id),
+            *extra_args,
+        )
+        saved_raw, saved_res = invoke_raw(
+            "lookup",
+            "--section-text",
+            *mixed_saved,
+            "--verify-patch",
+            mixed_patch,
+            "--section-id",
+            str(section_id),
+            *extra_args,
+        )
+        assert saved_raw == direct_raw, (section_id, extra_args)
+        assert saved_res["projection"] == "text", saved_res
+        return saved_res
+
+    sec1_default = check_section_text(1)
+    assert sec1_default["hunks"][0]["lines"][1]["status"] == "decoded", sec1_default
+    assert sec1_default["hunks"][0]["lines"][1]["text"] == "caf\u00e9", sec1_default
+
+    sec2_default = check_section_text(2)
+    sec2_add = sec2_default["hunks"][0]["lines"][1]
+    assert (
+        sec2_add["status"] == "undecodable"
+        and sec2_add["text"] is None
+        and sec2_add["reason"] == "undecodable_bytes"
+    ), sec2_add
+    sec2_cp1252 = check_section_text(2, "--content-encoding", "cp1252")
+    assert sec2_cp1252["hunks"][0]["lines"][1]["status"] == "decoded", sec2_cp1252
+    assert sec2_cp1252["hunks"][0]["lines"][1]["text"] == "\u201cprice \u20ac\u201d", (
+        sec2_cp1252
+    )
+
+    sec3_default = check_section_text(3)
+    sec3_add = sec3_default["hunks"][0]["lines"][1]
+    assert (
+        sec3_add["status"] == "undecodable"
+        and sec3_add["text"] is None
+        and sec3_add["reason"] == "undecodable_bytes"
+    ), sec3_add
+    sec3_sjis = check_section_text(3, "--content-encoding", "shift_jis")
+    assert sec3_sjis["hunks"][0]["lines"][1]["status"] == "decoded", sec3_sjis
+    assert sec3_sjis["hunks"][0]["lines"][1]["text"] == "\u65e5\u672c\u8a9e", sec3_sjis
+
+    # Authentic format 1 and stale parser_compatibility 2 saved files are rejected without mutation.
     legacy_file = directory / "legacy-v1.json"
     legacy_file.write_bytes(LEGACY_FORMAT_1_SAVED)
     info_err = invoke("info", "--file", legacy_file, status=1)
@@ -686,8 +974,39 @@ def check_cli(launcher, directory):
     assert b"format version 1" in lookup_err and b"cli index" in lookup_err, lookup_err
     assert legacy_file.read_bytes() == LEGACY_FORMAT_1_SAVED
 
+    legacy_v2_file = directory / "legacy-v2.json"
+    legacy_v2_file.write_bytes(LEGACY_FORMAT_2_V2_SAVED)
+    legacy_v2_patch = directory / "legacy-v2.diff"
+    legacy_v2_patch.write_bytes(LEGACY_FORMAT_2_V2_PATCH)
+    v2_body_args = [
+        "--file",
+        legacy_v2_file,
+        "--expect-id",
+        LEGACY_FORMAT_2_V2_SNAPSHOT_ID,
+        "--verify-patch",
+        legacy_v2_patch,
+        "--section-id",
+        "1",
+    ]
+    for op, args in (
+        ("info", ("--file", legacy_v2_file)),
+        ("lookup", ("--file", legacy_v2_file, "--inventory")),
+        ("lookup", ("--bytes", *v2_body_args)),
+        ("lookup", ("--check-sources", *v2_body_args)),
+        ("lookup", ("--section-text", *v2_body_args)),
+    ):
+        err = invoke(op, *args, status=1)
+        assert b"Unsupported parser compatibility" in err and b"cli index" in err, (
+            op,
+            args,
+            err,
+        )
+    assert legacy_v2_file.read_bytes() == LEGACY_FORMAT_2_V2_SAVED
+
     print(
-        f"Installed CLI passed capabilities, live navigation, format 2 comparisons ({pages} reassembled byte pages, source agreement, stale control, post-removal bounds) and format 1 rejection.",
+        f"Installed CLI passed capabilities, live navigation, format 2 (parser 3) comparisons "
+        f"({pages} reassembled byte pages, {text_pages} section-text pages, mixed-encoding UTF-8/cp1252/Shift-JIS workflows, "
+        f"source agreement, stale control, post-removal bounds) and stale v2 + format 1 rejection.",
         flush=True,
     )
 

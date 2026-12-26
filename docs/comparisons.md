@@ -1,10 +1,10 @@
 # Save and reopen a comparison
 
 Save a comparison when several processes need the same changed line numbers, section byte spans or repeatable source checks.
-The saved format 2 file contains paths, byte spans, edit ranges and metadata. Keep the patch separately if you need diff text, original section bytes (`--bytes`) or source-side verification (`--check-sources`).
+The saved format 2 file contains paths, byte spans, edit ranges and metadata. Keep the patch separately if you need diff text, original section bytes (`--bytes`), strictly decoded section text (`--section-text`) or source-side verification (`--check-sources`).
 
 For a single query, [look up changed lines directly](cli.md#find-changed-lines).
-For full details on path semantics, Git object formats, `--bytes` and `--check-sources`, see [Lookup reference](reference/lookup.md).
+For full details on path semantics, Git object formats, `--bytes`, `--section-text` and `--check-sources`, see [Lookup reference](reference/lookup.md).
 
 ## Save the comparison
 
@@ -63,6 +63,10 @@ diffchunk-mcp cli lookup --file comparison.json --expect-id SNAPSHOT_ID \
 diffchunk-mcp cli lookup --bytes --file comparison.json --expect-id SNAPSHOT_ID \
   --verify-patch changes.diff --section-id 1
 
+# Strictly decode hunk text for section 1 (add --content-encoding for non-UTF-8 sections)
+diffchunk-mcp cli lookup --section-text --file comparison.json --expect-id SNAPSHOT_ID \
+  --verify-patch changes.diff --section-id 1
+
 # Check section 1 against explicit source files (requires --expect-id and --verify-patch)
 diffchunk-mcp cli lookup --check-sources --file comparison.json --expect-id SNAPSHOT_ID \
   --verify-patch changes.diff --section-id 1 --old-file old.py --new-file new.py
@@ -82,9 +86,9 @@ git show "$new:new.py"
 
 ## Keep or remove the files
 
-A reader validates the saved file on each call. It only reads the original patch if you request verification, `--bytes` or `--check-sources`.
+A reader validates the saved file on each call. It only reads the original patch if you request verification, `--bytes`, `--section-text` or `--check-sources`.
 Keep both files private. Names and repository details can be sensitive.
 
 You control where the files live and when to delete them. An upgrade or uninstall leaves them in place.
-Saved format 1 files are retired; opening one fails without modifying the file, and you must regenerate a format 2 file from the original patch with `diffchunk-mcp cli index`.
+Saved format 1 files and stale format 2 files written with `parser_compatibility: 2` are not accepted; opening one fails without modifying the file, and you must regenerate a format 2 (`parser_compatibility: 3`) file from the original patch with `diffchunk-mcp cli index`.
 If a reader [can't open a saved file](troubleshooting.md#saved-comparison-errors), you may need the patch to create a new one.

@@ -52,7 +52,7 @@ diffchunk-mcp cli index --patch complete.diff --out comparison.json --paths git 
 ## Lookup rejects a patch
 
 Lookup checks section boundaries, file names and line counts before reporting coordinates.
-Regenerate a malformed or incomplete patch. Exact comparisons accept UTF-8, UTF-16, UTF-32, ASCII and ISO-8859-1 (default `auto` detects UTF-32/UTF-16 BOMs or strict UTF-8); pass `--encoding` when opening a non-UTF-8 file without a BOM.
+Regenerate a malformed or incomplete patch. In default `auto` mode, exact comparisons detect UTF-32/UTF-16 BOMs or parse raw Git patches byte-first in `utf-8` mode, accepting mixed-encoding non-UTF-8 hunk bodies and `@@` trailers (marking affected sections `text_decodability: "undecodable"`). Pass `--encoding` with one of the curated stateless codecs listed by `diffchunk-mcp cli info` (35 ASCII-superset codecs plus whole-patch UTF-16/UTF-32 transports) when opening a uniform non-UTF-8 patch without a BOM. To read non-UTF-8 sections in a mixed-encoding patch without re-encoding the whole file, use `cli lookup --section-text` with `--content-encoding` (or paired `--old-encoding` and `--new-encoding`).
 
 ## Saved comparison errors
 

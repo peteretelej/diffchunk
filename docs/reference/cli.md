@@ -100,14 +100,16 @@ Before using a saved comparison, check these fields in `result`.
 | --- | --- |
 | `operations` | Includes `info`, `index`, `lookup` and all six live navigation commands |
 | `response_version` | 1 |
-| `parser_compatibility` | 2 |
+| `parser_compatibility` | 3 |
 | `writable_formats` | `[2]` |
 | `readable_formats` | `[2]` |
 | `path_semantics` | `["git", "literal", "unknown"]` |
 | `git_object_formats` | `["sha1", "sha256", "unknown"]` |
-| `projections` | `["inventory", "detail", "bytes", "agreement"]` |
+| `projections` | `["inventory", "detail", "bytes", "agreement", "text"]` |
+| `encodings` | Sorted list of 39 curated stateless codecs (35 ASCII-superset codecs plus UTF-16/UTF-32 transports) |
+| `content_encodings` | Sorted list of 35 curated ASCII-superset codecs accepted by `--section-text` overrides |
 
-Saved comparison format 1 is retired. Opening a format 1 file fails without modifying the file; regenerate a format 2 file from the original patch with `diffchunk-mcp cli index`. See [Lookup reference](lookup.md).
+Saved comparison format 1 is retired, and format 2 files written with stale `parser_compatibility: 2` are no longer accepted. Opening either fails without modifying the file; regenerate a format 2 (`parser_compatibility: 3`) file from the original patch with `diffchunk-mcp cli index`. See [Lookup reference](lookup.md).
 
 When launching from another process, use the full path to the executable, close standard input, capture both output streams and set a timeout.
 Treat timeouts and unexpected responses as failures. You can still use a working MCP client to read the original patch.
