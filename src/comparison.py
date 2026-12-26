@@ -694,7 +694,8 @@ def navigation_paths(section: str) -> list[str]:
     match = None
     for old, new in _iter_label_pairs(header, b" "):
         left, right = old.octets, new.octets
-        assert left is not None and right is not None
+        if left is None or right is None:
+            raise ValueError("Missing Git header path")
         if old_path and not left.endswith(old_path):
             continue
         if new_path and not right.endswith(new_path):
