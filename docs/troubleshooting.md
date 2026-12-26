@@ -3,8 +3,9 @@
 ## No changes
 
 First check that your patch contains the changes you expected.
-The server and CLI navigation commands look for Git sections starting with `diff --git a/`.
-For a plain unified diff, use [lookup](reference/lookup.md) to get line ranges.
+Chunk and file navigation looks for Git sections starting with `diff --git `.
+Copy a label from the chunk list. For example, a header with `old/x` and `new/x` keeps both labels.
+For a plain unified diff or an ambiguous Git label, use [lookup](reference/lookup.md) or [lookup_patch](mcp.md#read-exact-section-text) and select the section by ID.
 
 Generated files and sections without nonblank edits may all be filtered out.
 Try again with the filters disabled.

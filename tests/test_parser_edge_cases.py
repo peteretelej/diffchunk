@@ -18,12 +18,15 @@ class TestParserEdgeCases:
 
     def test_section_boundaries_and_newlines(self, tools):
         data = (
-            b"preamble\rdiff --git a/a b/a\r\n+first\r"
-            b"diff --git a/incomplete\n+next\v"
+            b"preamble\rdiff --git a/fake b/fake\ndiff --git a/a b/a\r\n+first\r"
+            b"diff --git a/incomplete\n+next\vdiff --git a/fake b/fake\n"
             b"diff --git a/b b/c\n+last\n\n"
         )
         assert list(tools.chunker.parser.parse_sections(data)) == [
-            (["a"], "diff --git a/a b/a\n+first\ndiff --git a/incomplete\n+next\v"),
+            (
+                ["a"],
+                "diff --git a/a b/a\n+first\rdiff --git a/incomplete\n+next\vdiff --git a/fake b/fake",
+            ),
             (["b", "c"], "diff --git a/b b/c\n+last\n"),
         ]
 

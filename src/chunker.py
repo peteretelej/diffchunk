@@ -1,7 +1,7 @@
 """Diff chunking functionality."""
 
 from .models import DiffChunk, DiffSession, HunkContinuation, byte_size
-from .parser import DiffParser
+from .parser import HUNK_HEADER, DiffParser
 
 DEFAULT_MAX_CHUNK_BYTES = 12_000
 
@@ -55,7 +55,7 @@ class DiffChunker:
         current_chunk_lines = 0
         current_chunk_content: list[str] = []
         current_chunk_bytes = 0
-        current_chunk_files: list[str] = []
+        current_chunk_files: list[list[str]] = []
         current_chunk_file_line_counts: dict[str, int] = {}
         current_chunk_file_changes: dict[str, tuple[int, int]] = {}
 
@@ -85,7 +85,7 @@ class DiffChunker:
             content_lines = self.parser.count_lines(content)
             content_bytes = byte_size(content)
 
-            # Use the b/ path (last file) as the canonical name
+            # Count each section once, even when both labels are searchable.
             file_name = files[-1]
 
             # Check if this file needs to be split (either budget exceeded)
@@ -119,13 +119,15 @@ class DiffChunker:
                     file_chunks, 1
                 ):
                     sub_file_line_counts = {file_name: sub_lines}
-                    sub_added, sub_removed = self.parser.count_changes(sub_content)
+                    sub_added, sub_removed = self.parser.count_changes(
+                        sub_content, continuation.header_lines if continuation else None
+                    )
                     sub_file_changes = {file_name: (sub_added, sub_removed)}
                     self._save_chunk(
                         session,
                         chunk_number,
                         [sub_content],
-                        files,
+                        [files],
                         sub_lines,
                         parent_file=parent_file,
                         sub_chunk_index=sub_index if len(file_chunks) > 1 else None,
@@ -167,7 +169,7 @@ class DiffChunker:
 
                 # Add to current chunk
                 current_chunk_content.append(content)
-                current_chunk_files.extend(files)
+                current_chunk_files.append(files)
                 current_chunk_lines += content_lines
                 current_chunk_bytes += content_bytes
                 prev_lines = current_chunk_file_line_counts.get(file_name, 0)
@@ -208,7 +210,7 @@ class DiffChunker:
         session: DiffSession,
         chunk_number: int,
         content_list: list[str],
-        files: list[str],
+        files: list[list[str]],
         line_count: int,
         parent_file: str | None = None,
         sub_chunk_index: int | None = None,
@@ -217,18 +219,11 @@ class DiffChunker:
         continuation: HunkContinuation | None = None,
     ) -> None:
         """Save a chunk to the session."""
-        # Remove duplicates from files while preserving order
-        unique_files = []
-        seen = set()
-        for file_path in files:
-            if file_path not in seen:
-                unique_files.append(file_path)
-                seen.add(file_path)
-
         chunk = DiffChunk(
             number=chunk_number,
             content="\n\n".join(content_list),
-            files=unique_files,
+            files=list(dict.fromkeys(name for group in files for name in group)),
+            section_paths=[group[-1] for group in files],
             line_count=line_count,
             parent_file=parent_file,
             sub_chunk_index=sub_chunk_index,
@@ -248,9 +243,8 @@ class DiffChunker:
     ) -> list[tuple[str, int, HunkContinuation | None]]:
         """Prefer hunk boundaries, keeping the raw file header in every part."""
         lines = content.split("\n")
-        hunk_pattern = self.parser.hunk_header_pattern
         for start, line in enumerate(lines):
-            if hunk_pattern.match(line):
+            if HUNK_HEADER.match(line):
                 break
         else:
             return [(content, file_line_count, None)]
@@ -265,12 +259,12 @@ class DiffChunker:
 
         def save(end: int) -> None:
             part = header + lines[start:end]
-            count = sum(1 for entry in part if entry.strip())
+            count = sum(1 for entry in part if entry)
             chunks.append(("\n".join(part), count, continuation))
 
         for i in range(start, len(lines)):
             line = lines[i]
-            if line.startswith("@@ ") and hunk_pattern.match(line):
+            if line.startswith("@@ ") and HUNK_HEADER.match(line):
                 if i > start and (
                     body_lines + len(header) >= target
                     or body_bytes + header_bytes >= max_chunk_bytes
@@ -282,7 +276,7 @@ class DiffChunker:
                 if i == start:
                     continuation = None
 
-            if line.strip():
+            if line:
                 body_lines += 1
             body_bytes += byte_size(line) + 1
 
@@ -295,7 +289,7 @@ class DiffChunker:
                 start = hunk_start
                 continuation = None
                 remaining = lines[start : i + 1]
-                body_lines = sum(1 for entry in remaining if entry.strip())
+                body_lines = sum(1 for entry in remaining if entry)
                 body_bytes = sum(byte_size(entry) + 1 for entry in remaining)
             elif at_line_limit:
                 # Only the hard line limit may cut through a hunk. Carry both

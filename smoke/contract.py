@@ -31,6 +31,26 @@ PARAMETERS = {
         "exclude_patterns": NULLABLE_STRING,
         "context_lines": NULLABLE_INTEGER,
     },
+    "lookup_patch": {
+        "section_id": NULLABLE_INTEGER,
+        "expect_id": NULLABLE_STRING,
+        "content_encoding": NULLABLE_STRING,
+        "old_encoding": NULLABLE_STRING,
+        "new_encoding": NULLABLE_STRING,
+        "paths": {
+            "type": "string",
+            "enum": ["git", "literal", "unknown"],
+            "default": "unknown",
+        },
+        "encoding": {"type": "string", "default": "auto"},
+        "git_object_format": {
+            "type": "string",
+            "enum": ["sha1", "sha256", "unknown"],
+            "default": "unknown",
+        },
+        "max_bytes": {"type": "integer", "default": 20000},
+        "continuation": NULLABLE_STRING,
+    },
     "list_chunks": {},
     "get_chunk": {
         "chunk_number": {"type": "integer"},
@@ -47,6 +67,10 @@ PARAMETERS = {
 }
 
 CURRENT = "diffchunk://current"
+CR_PATCH = (
+    b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n"
+    b" def bare():\r    x = 1\n-    return 1\n+    return 2\rrest\n"
+)
 EMPTY = {"loaded": False, "message": "No diffs currently loaded"}
 
 RENAME_PATCH = b"""diff --git a/old.py b/new.py
@@ -316,6 +340,17 @@ def check_cli(launcher, directory):
         {"path": "new.py", "lines": 13, "added": 1, "removed": 2}
     ], chunk
     assert "-obsolete" in invoke("chunk", "--patch", rename_patch, "--number", "1")
+
+    cr_patch = directory / "embedded-cr.diff"
+    cr_patch.write_bytes(CR_PATCH)
+    for mode in ("raw", "annotated", "compact"):
+        content = invoke(
+            "chunk", "--patch", cr_patch, "--number", "1", "--format", mode
+        )
+        expected = (
+            "+    return 2\rrest" if mode == "raw" else "   2 +    return 2\rrest"
+        )
+        assert expected in content, content
 
     # Unified format 2 comparison, bytes pagination, and source agreement checks.
     patch = directory / "evidence.diff"
@@ -1073,6 +1108,54 @@ async def check_resources(session, directory):
     assert state == EMPTY, state
 
 
+async def check_patch_reads(session, directory):
+    path = directory / "changes.patch"
+    arguments = {"absolute_file_path": str(path)}
+
+    async def read(tool, **options):
+        response = await session.call_tool(tool, arguments | options)
+        assert not response.is_error, response.content
+        return response.content[0].text
+
+    path.write_bytes(CR_PATCH)
+    raw = await read("get_chunk", chunk_number=1, include_context=False)
+    assert raw == path.read_bytes().decode().removesuffix("\n"), raw
+    assert await read("get_file_diff", file_path="x") == raw
+    batch = json.loads(await read("get_file_diffs", file_paths=["x"]))
+    assert batch["files"] == [{"path": "x", "diff": raw, "lines": 7}], batch
+    for mode in ("annotated", "compact"):
+        result = await read("get_chunk", chunk_number=1, format=mode)
+        assert "   2 +    return 2\rrest" in result, result
+
+    path.write_bytes(MIXED_PATCH)
+    raw = await read("get_chunk", chunk_number=1)
+    assert "new/c.txt" in raw and "[undecodable UTF-8:" in raw and "\ufffd" not in raw
+    options = {"paths": "literal", "git_object_format": "sha1"}
+    inventory = json.loads(await read("lookup_patch", **options))["result"]
+    assert inventory["patch_sha256"] == MIXED_PATCH_SHA256
+    assert inventory["scope"]["sections"] == 3 and inventory["scope"]["complete"]
+    for section, codec, expected in [
+        (1, "utf-8", "café"),
+        (2, "cp1252", "“price €”"),
+        (3, "shift_jis", "日本語"),
+    ]:
+        page = json.loads(
+            await read(
+                "lookup_patch",
+                **options,
+                expect_id=inventory["snapshot_id"],
+                section_id=section,
+                old_encoding="utf-8",
+                new_encoding=codec,
+            )
+        )["result"]
+        assert page["delivery_complete"] and page["patch_verified"], page
+        lines = page["hunks"][0]["lines"]
+        assert [line["text"] for line in lines] == ["old", expected], lines
+    await read("unload_diff")
+    print("Installed MCP passed Git record, file, batch and mixed section checks.")
+
+
 async def main(launcher):
     with TemporaryDirectory() as directory:
         server = StdioServerParameters(
@@ -1084,6 +1167,7 @@ async def main(launcher):
         ):
             await check_discovery(session)
             await check_resources(session, Path(directory).resolve())
+            await check_patch_reads(session, Path(directory).resolve())
     print("Installed server passed initialization, tool discovery and resource checks.")
 
 

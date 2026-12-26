@@ -14,6 +14,16 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .comparison import GitObjectFormat, PathSemantics
+from .lookup import (
+    RESPONSE_VERSION,
+    Provenance,
+    encode_response,
+    lookup,
+    lookup_text,
+    normalize_selection,
+    read_evidence,
+)
 from .tools import DiffChunkTools
 
 logging.basicConfig(
@@ -106,6 +116,85 @@ def load_diff(
 
 
 @_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
+def lookup_patch(
+    absolute_file_path: Annotated[
+        str, Field(description="Absolute path to the original patch")
+    ],
+    section_id: Annotated[
+        int | None, Field(strict=True, description="One section ID from the inventory")
+    ] = None,
+    expect_id: str | None = None,
+    content_encoding: str | None = None,
+    old_encoding: str | None = None,
+    new_encoding: str | None = None,
+    paths: PathSemantics = "unknown",
+    encoding: str = "auto",
+    git_object_format: GitObjectFormat = "unknown",
+    max_bytes: Annotated[int, Field(strict=True)] = 20000,
+    continuation: str | None = None,
+) -> str:
+    """Inventory the original unfiltered patch, then read exact lines by section ID.
+
+    Start with just the patch path. Pass result.snapshot_id as expect_id and
+    one section_id for text, Git line numbers, byte spans and decoding status.
+    Use content_encoding or paired old_encoding and new_encoding for that section.
+    Strict Python codecs apply. Successful decoding cannot prove author intent.
+    Keep every argument unchanged when resuming with result.continuation.
+    Use paths="git" only for known a/ and b/ prefixes, or "literal" for intact labels.
+    """
+    inventory = section_id is None
+    if inventory and any(
+        value is not None for value in (content_encoding, old_encoding, new_encoding)
+    ):
+        raise ValueError("Content encodings require section_id")
+    if not inventory and not expect_id:
+        raise ValueError("Section text requires expect_id from the inventory")
+    selection = normalize_selection(
+        inventory,
+        [],
+        [] if section_id is None else [section_id],
+        text_projection=not inventory,
+    )
+    path, _ = tools.canonical_path(absolute_file_path)
+    try:
+        verified = read_evidence(
+            path, encoding, paths, git_object_format, Provenance(), expect_id
+        )
+    except OSError as e:
+        raise ValueError(f"Cannot access file {absolute_file_path}: {e}") from e
+
+    def encode(result: dict[str, Any]) -> bytes:
+        return encode_response("lookup", result, False)
+
+    if inventory:
+        page = lookup(
+            verified,
+            selection,
+            response_version=RESPONSE_VERSION,
+            text=False,
+            max_bytes=max_bytes,
+            continuation=continuation,
+            encode_response=encode,
+            expected_id=expect_id,
+        )
+    else:
+        page = lookup_text(
+            verified,
+            selection,
+            content_encoding=content_encoding,
+            old_encoding=old_encoding,
+            new_encoding=new_encoding,
+            response_version=RESPONSE_VERSION,
+            text=False,
+            max_bytes=max_bytes,
+            continuation=continuation,
+            encode_response=encode,
+            expected_id=expect_id,
+        )
+    return page.decode("utf-8")
+
+
+@_register_tool(ToolAnnotations(readOnlyHint=True))  # type: ignore[call-arg]
 def list_chunks(
     absolute_file_path: Annotated[
         str, Field(description="Absolute path to the diff file")
@@ -136,7 +225,7 @@ def get_chunk(
         ),
     ] = "raw",
 ) -> str:
-    """Retrieve the actual content of a specific numbered chunk from a diff file. Auto-loads the diff file if not already loaded. Use this for systematic analysis of changes chunk-by-chunk, or to examine specific chunks identified via list_chunks or find_chunks_for_files. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT read diff files directly - they exceed LLM context windows. This tool provides manageable portions of large diffs. Track your progress through chunks when doing comprehensive analysis and clean up tracking documents before final results. Output larger than a safe byte limit (default 19000 bytes, env DIFFCHUNK_MAX_OUTPUT_BYTES) is truncated at a character boundary with an inline [TRUNCATED] marker naming retry options."""
+    """Retrieve a numbered Git patch preview. Lone carriage returns are data. For [undecodable UTF-8: ...] bytes use lookup_patch with a declared content encoding. Auto-loads the diff file if not already loaded. Use this for systematic analysis of changes chunk-by-chunk, or to examine specific chunks identified via list_chunks or find_chunks_for_files. CRITICAL: You must use an absolute directory path - relative paths will fail. DO NOT read diff files directly - they exceed LLM context windows. This tool provides manageable portions of large diffs. Track your progress through chunks when doing comprehensive analysis and clean up tracking documents before final results. Output larger than a safe byte limit (default 19000 bytes, env DIFFCHUNK_MAX_OUTPUT_BYTES) is truncated at a character boundary with an inline [TRUNCATED] marker naming retry options."""
     logger.info(
         "get_chunk: %s chunk=%d", os.path.basename(absolute_file_path), chunk_number
     )

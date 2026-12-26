@@ -22,7 +22,7 @@ Each section has a comparison-local ordinal `id`, half-open byte `span`, section
 
 Original edit blocks report inclusive one-based ranges independently on each side. Context and hunk boundaries terminate edit blocks, while a no-newline marker consumes no coordinates. Every text hunk must satisfy its declared lengths and contain an addition or deletion. Additions and deletions with an absent side must cover the surviving side continuously from line one. Recognized binary sections have unavailable text coordinates (`reason: "binary"`) and contribute no omission; Git binary patches check base85 record widths, alphabet and block terminators. Git submodule pointers (`160000`, `reason: "unsupported_gitlink"`) and bodyless additions/deletions lacking full empty-blob evidence (`reason: "unconfirmed_empty_file"`) stay in the inventory with unavailable coordinates and count as omissions (`section.unsupported`). Comparable full Git labels require declared `sha1` for 40-digit hashes or compatible 64-digit SHA-256 hashes and a blob mode (`100644`, `100755`, `120000`). Malformed structure, unrecognized trailers, nonempty input without sections and ambiguous byte mappings fail the comparison.
 
-Hunk events keep normalized one-based starts and counts, including the insertion position for a zero count. Each context, removal and addition stores the payload range following its indicator, physical terminator and any separate no-newline annotation. Source-byte ranges require an ASCII-superset encoding (`ASCII_SUPERSET_CODECS`) and unambiguous LF structural framing. A carriage return in a body record before its framing LF belongs to the source; a no-newline annotation excludes only that LF and ends the affected side at that line (later events or coordinates beyond that end are rejected). Transcoded UTF-16/UTF-32 patches, non-LF structural framing, body records without framing LF and gitlink commit records leave exact patch spans available and source mapping unavailable. Comparison extraction is independent of the permissive live chunker in `src/parser.py`, which continues to handle filtering, chunk budgets, heuristic encoding detection and case-insensitive file matching for MCP tools and live CLI navigation.
+Hunk events keep normalized one-based starts and counts, including the insertion position for a zero count. Each context, removal and addition stores the payload range following its indicator, physical terminator and any separate no-newline annotation. Source-byte ranges require an ASCII-superset encoding (`ASCII_SUPERSET_CODECS`) and unambiguous LF structural framing. A carriage return in a body record before its framing LF belongs to the source; a no-newline annotation excludes only that LF and ends the affected side at that line (later events or coordinates beyond that end are rejected). Transcoded UTF-16/UTF-32 patches, non-LF structural framing, body records without framing LF and gitlink commit records leave exact patch spans available and source mapping unavailable. Comparison extraction is independent of the permissive live chunker in `src/parser.py`, which continues to handle filtering, chunk budgets, line-based previews and case-insensitive file matching for MCP tools and live CLI navigation.
 
 ## Saved comparison lifecycle
 
@@ -59,7 +59,7 @@ Transformation checking gives explicit presence contradictions highest precedenc
 Since 1.0.0, diffchunk follows semantic versioning for the MCP server.
 The following changes require a major release.
 
-- Changing any of the seven [tool names](mcp.md#review-a-diff), parameter names or defaults
+- Changing any of the eight [tool names](mcp.md#review-a-diff), parameter names or defaults
 - Changing result shapes, including [empty results](#empty-results) and the `diffchunk://current` resource
 - Changing the `DIFFCHUNK_MAX_CHUNK_BYTES` or `DIFFCHUNK_MAX_OUTPUT_BYTES` environment variables
 - Changing error messages or how the server delivers them to clients
@@ -102,6 +102,10 @@ An empty diff (or one whose changes are all filtered out) loads as a success wit
 - `get_file_diff` raises `ValueError` ("no files in the diff - it is empty or fully filtered") instead of the no-match message
 
 Non-empty diffs are unchanged and never carry `empty`/`reason` fields.
+
+### lookup_patch
+
+This stateless read uses the same verified inventory and section text projections as direct CLI lookup. It uses the same version 1 JSON envelope, snapshot ID, response byte accounting and continuation bindings. See [exact MCP reads](mcp.md#read-exact-section-text). Saved comparison files remain CLI-only.
 
 ### list_chunks (Auto-loading)
 
@@ -263,9 +267,15 @@ class DiffStats:
 
 ### State Management
 
-Each lookup reads the file once. The canonical path and full SHA-256 digest of those bytes identify a session. On a miss the parser consumes those same bytes. An explicit `load_diff` replaces the chunk view for that key with the requested filters, context and chunk limits.
+Each live navigation call reads the file once. The canonical path and full SHA-256 digest of those bytes identify a session. On a miss the parser consumes those same bytes. An explicit `load_diff` replaces the chunk view for that key with the requested filters, context and chunk limits.
 
 The server retains at most one index mapping names to original sections in patch order. A rename contributes both names. A single-file lookup first matches against the filtered chunk view. A batch matches against the originals. Evicting the index leaves the chunk view intact. The next file lookup rebuilds the index from the verified bytes.
+
+### Preview records
+
+A Git preview accepts partial hunks and separates records only at LF. It displays CRLF as LF and preserves embedded CR and Unicode separators. A CR before the framing LF of a line with an LF-framed no-newline marker remains content. The preview excludes a trailing Git version signature and restores the context space for a suppressed blank record within both hunk counts. A leading patch byte order mark selects UTF-8, UTF-16 or UTF-32. Other patches use UTF-8. Invalid UTF-8 bytes in a preview appear as labeled hexadecimal runs. A literal replacement character in valid UTF-8 remains text.
+
+Navigation uses the Git label parser for headers and paired file markers. It strips conventional paired prefixes and keeps other display labels intact. Rename, copy, mode and binary records help disambiguate labels and determine which sides are present. Conflicting or ambiguous splits raise errors. Names with undecodable bytes get reversible byte labels such as `b'fil\xe9.txt'`. Whitespace-only and escaped names are quoted. Use the exact inventory to inspect unresolved labels and select a section by ID. Only the caller can declare the path convention.
 
 ### Chunking Strategy
 
@@ -338,7 +348,7 @@ def get_chunk(
 ) -> str
 ```
 
-- `"raw"` (default) - returns the original diff content, identical to pre-feature behavior
+- `"raw"` (default) - returns the patch preview with indicators and headers
 - `"annotated"` - structured output with `## File:` headers, `__new hunk__`/`__old hunk__` separation, new-file line numbers, and function context from `@@` headers
 - `"compact"` - token-efficient output showing only new hunks (context + added lines), omitting removed lines and `__old hunk__` sections
 

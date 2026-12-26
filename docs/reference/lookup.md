@@ -211,6 +211,20 @@ Decoding is always strict and never substitutes replacement characters (`\ufffd`
 
 Responses are bounded by `--max-bytes` and split between whole hunk lines. Version 2 continuation tokens for `--section-text` bind `decoding` alongside the snapshot ID, settings, selection, verification state, text mode and byte budget; changing `--content-encoding`, `--old-encoding` or `--new-encoding` across pages invalidates the token.
 
+### Interpreting decoded text
+
+[The MCP tool](../mcp.md#read-exact-section-text) and CLI use the same strict Python codecs. Compare the reported `decoding` and per-line status. A matching patch digest verifies bytes. It cannot establish the author’s encoding. A wrong declaration can still produce valid text, and other runtimes can use different mappings for the same name.
+
+| Bytes (hex) | Python codec | Result |
+| --- | --- | --- |
+| `81 60` | `shift_jis` / `cp932` | U+301C / U+FF5E |
+| `87 40` | `shift_jis` / `cp932` | undecodable / U+2460 |
+| `80` | `cp1252` / `gbk` | U+20AC / undecodable |
+| `81` | `cp1252` | undecodable |
+| `ef bb bf` in hunk content | `utf-8` | U+FEFF |
+
+A byte order mark at the start of the patch is separate from hunk content. Use original bytes when comparing with a reader that removes marks, normalizes line endings or uses a different codec. Treat unresolved encoding choices as uncertain.
+
 ## Comparison identity and encodings
 
 Both `index` and `lookup --patch` accept the following options. Saved queries use the stored values and reject preparation overrides.

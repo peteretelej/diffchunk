@@ -44,7 +44,7 @@ Each invocation loads the patch again.
 | `--exclude-patterns GLOBS` | None | Drop matching paths, even if included |
 | `--context-lines N` | All context | Keep up to N lines around each change. Use 0 for changes only |
 
-Pass multiple patterns as one comma-separated argument.
+Pass multiple patterns as one comma-separated argument. Spaces are part of each pattern, including spaces next to a comma. Empty entries are ignored.
 
 ```sh
 # Count Python and JavaScript changes outside the tests directory

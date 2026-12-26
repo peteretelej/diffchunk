@@ -27,8 +27,26 @@ from .comparison import (
     resolve_content_codec,
 )
 
+RESPONSE_VERSION = 1
 IDENTITY_VERSION = 2
 CURSOR_VERSION = 2
+
+
+def encode_response(operation: str, result: Any, text: bool) -> bytes:
+    if text and isinstance(result, str):
+        output = result
+    else:
+        output = json.dumps(
+            {
+                "response_version": RESPONSE_VERSION,
+                "operation": operation,
+                "result": result,
+            },
+            ensure_ascii=False,
+            indent=2 if text else None,
+            separators=None if text else (",", ":"),
+        )
+    return output.encode("utf-8") + b"\n"
 
 
 def canonical_json(value: Any) -> bytes:

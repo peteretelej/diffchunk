@@ -25,7 +25,7 @@ MISSING_MESSAGE = (
 WORKING_DIFF = str(Path(__file__).parent / "test_data" / "minimal_working.diff")
 
 
-def test_seven_tools_registered():
+def test_tools_registered():
     names = sorted(tool.name for tool in asyncio.run(server.list_tools()))
     assert names == [
         "find_chunks_for_files",
@@ -34,6 +34,7 @@ def test_seven_tools_registered():
         "get_file_diffs",
         "list_chunks",
         "load_diff",
+        "lookup_patch",
         "unload_diff",
     ]
 

@@ -922,10 +922,10 @@ def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
     import json
 
     from src import lookup as lookup_mod
-    from src.cli import _encode_response
     from src.index import publish, read_saved
     from src.lookup import (
         Provenance,
+        encode_response,
         lookup_agreement,
         normalize_selection,
         read_evidence,
@@ -962,7 +962,7 @@ def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
         new_absent=False,
         max_bytes=20000,
         continuation=None,
-        encode_response=lambda result: _encode_response("lookup", result, False),
+        encode_response=lambda result: encode_response("lookup", result, False),
         expected_id=snap_id,
     )
     payload = json.loads(out)["result"]
@@ -990,7 +990,7 @@ def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
             new_absent=False,
             max_bytes=20000,
             continuation=None,
-            encode_response=lambda result: _encode_response("lookup", result, False),
+            encode_response=lambda result: encode_response("lookup", result, False),
             expected_id=snap_id,
         )
     with pytest.raises(ValueError, match="Expected snapshot ID"):
@@ -1003,7 +1003,7 @@ def test_saved_replay_preserves_auto_bom_policy_and_fails_before_sources(
             new_absent=False,
             max_bytes=20000,
             continuation=None,
-            encode_response=lambda result: _encode_response("lookup", result, False),
+            encode_response=lambda result: encode_response("lookup", result, False),
             expected_id="0" * 64,
         )
 

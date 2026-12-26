@@ -22,6 +22,8 @@ diffchunk-mcp cli list --patch changes.diff --text
 Already have a Git patch? Pass its path to `--patch`.
 Use `--text` for readable output or leave it off for compact JSON.
 
+Previews split Git lines at LF, display CRLF as LF and keep embedded carriage returns. They use UTF-8 unless a patch byte order mark selects a different encoding. If you see `[undecodable UTF-8: ...]`, use [section text](reference/lookup.md#decoded-section-text) with the known source encoding. For literal labels such as `new/src/main.py`, keep the prefix shown in the list. Copy trailing spaces and quoted byte escapes exactly when selecting a file.
+
 ## Read a file
 
 Pick a path from the list. Use the name as it appears in the patch, even if you run the command outside the repository.

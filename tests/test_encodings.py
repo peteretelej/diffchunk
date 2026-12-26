@@ -98,24 +98,10 @@ class TestAdversarialUtf7:
             f"{fixture_name} content was mangled by encoding detection"
         )
 
-    def test_utf7_never_detected(self, tools, test_data_dir, monkeypatch):
-        """The parser's detection path never reports utf-7 for the fixture set."""
-        import chardet
-
-        real_detect = chardet.detect
-        detected: list[dict] = []
-
-        def spy(data, *args, **kwargs):
-            result = real_detect(data, *args, **kwargs)
-            detected.append(result)
-            return result
-
-        monkeypatch.setattr(chardet, "detect", spy)
-
-        for fixture_name in UTF7_ADVERSARIAL_FIXTURES:
-            result = tools.load_diff(str(test_data_dir / fixture_name))
-            assert result["chunks"] > 0, f"{fixture_name} should parse successfully"
-
-        assert detected, "expected at least one detect call across the fixture set"
-        encodings = [result.get("encoding") for result in detected]
-        assert all(encoding != "utf-7" for encoding in encodings), encodings
+    def test_plus_sequences_remain_literal(self, tools, tmp_path):
+        path = tmp_path / "ascii.diff"
+        content = b"diff --git a/x b/x\n@@ -1 +1 @@\n-old\n++AKM-\n"
+        path.write_bytes(content)
+        assert tools.get_file_diff(str(path), "x") == content.decode("ascii").rstrip(
+            "\n"
+        )

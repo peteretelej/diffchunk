@@ -1,7 +1,6 @@
 """One-shot diff navigation and exact patch comparisons without starting the MCP server."""
 
 import argparse
-import json
 import os
 import sys
 from importlib.metadata import version
@@ -10,7 +9,9 @@ from typing import Any
 from .comparison import ASCII_SUPERSET_CODECS, PARSER_COMPATIBILITY, SUPPORTED_CODECS
 from .index import FORMAT_VERSION, inspect_saved, publish, read_saved
 from .lookup import (
+    RESPONSE_VERSION,
     VerifiedEvidence,
+    encode_response,
     lookup,
     lookup_agreement,
     lookup_bytes,
@@ -22,7 +23,6 @@ from .lookup import (
 from .models import FormatMode
 from .tools import DiffChunkTools, resolve_load_options
 
-RESPONSE_VERSION = 1
 _PATH_SEMANTICS = ("git", "literal", "unknown")
 _GIT_OBJECT_FORMATS = ("sha1", "sha256", "unknown")
 _PROJECTIONS = ("inventory", "detail", "bytes", "agreement", "text")
@@ -281,23 +281,6 @@ def _info() -> dict[str, Any]:
     }
 
 
-def _encode_response(operation: str, result: Any, text: bool) -> bytes:
-    if text and isinstance(result, str):
-        output = result
-    else:
-        output = json.dumps(
-            {
-                "response_version": RESPONSE_VERSION,
-                "operation": operation,
-                "result": result,
-            },
-            ensure_ascii=False,
-            indent=2 if text else None,
-            separators=None if text else (",", ":"),
-        )
-    return output.encode("utf-8") + b"\n"
-
-
 def _prepare(
     args: argparse.Namespace, expected_id: str | None = None
 ) -> VerifiedEvidence:
@@ -382,7 +365,7 @@ def _lookup_response(args: argparse.Namespace) -> bytes:
     )
 
     def encode(result: dict[str, Any]) -> bytes:
-        return _encode_response(args.operation, result, args.text)
+        return encode_response(args.operation, result, args.text)
 
     if args.check_sources:
         return lookup_agreement(
@@ -463,7 +446,7 @@ def main(argv: list[str]) -> int:
                 result = publish(_prepare(args).comparison, args.out)
             else:
                 result = _live_result(args)
-            output = _encode_response(args.operation, result, args.text)
+            output = encode_response(args.operation, result, args.text)
         sys.stdout.buffer.write(output)
     except Exception as e:  # noqa: BLE001 - report operation failures at the CLI boundary
         print(f"Error: {e}", file=sys.stderr)

@@ -1,9 +1,9 @@
 """Chunk content formatting for different output modes."""
 
-import re
 from dataclasses import dataclass
 
 from .models import FormatMode, HunkContinuation
+from .parser import HUNK_HEADER
 
 
 @dataclass
@@ -32,16 +32,12 @@ class FileSection:
     hunks: list[Hunk]
 
 
-# Regex for @@ header: @@ -old_start[,old_count] +new_start[,new_count] @@ [context]
-_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
-
-
 def _parse_hunk_header(line: str) -> tuple[int, int, str | None] | None:
     """Parse an @@ header line into (old_start, new_start, function_context).
 
     Returns None if the line is not a valid hunk header.
     """
-    m = _HUNK_HEADER_RE.match(line)
+    m = HUNK_HEADER.match(line)
     if not m:
         return None
     old_start = int(m.group(1))
@@ -52,7 +48,7 @@ def _parse_hunk_header(line: str) -> tuple[int, int, str | None] | None:
 
 
 def _parse_file_sections(
-    content: str, continuation: HunkContinuation | None = None
+    content: str, section_paths: list[str], continuation: HunkContinuation | None = None
 ) -> list[FileSection]:
     """Split chunk content into file sections and their hunks."""
     sections: list[FileSection] = []
@@ -91,12 +87,7 @@ def _parse_file_sections(
         # Detect file boundary
         if line.startswith("diff --git "):
             _flush_file()
-            # Extract b/ path
-            parts = line.split(" b/", 1)
-            if len(parts) == 2:
-                current_path = parts[1]
-            else:
-                current_path = line  # fallback
+            current_path = section_paths[len(sections)]
             continue
 
         # Detect hunk header
@@ -195,10 +186,10 @@ def _has_added_or_context_lines(hunk: Hunk) -> bool:
 
 
 def _format_annotated(
-    content: str, chunk_files: list[str], continuation: HunkContinuation | None = None
+    content: str, section_paths: list[str], continuation: HunkContinuation | None = None
 ) -> str:
     """Format chunk content into annotated format with line numbers and hunk separation."""
-    sections = _parse_file_sections(content, continuation)
+    sections = _parse_file_sections(content, section_paths, continuation)
 
     if not sections:
         # No parseable diff content, return as-is
@@ -224,14 +215,14 @@ def _format_annotated(
 
 
 def _format_compact(
-    content: str, chunk_files: list[str], continuation: HunkContinuation | None = None
+    content: str, section_paths: list[str], continuation: HunkContinuation | None = None
 ) -> str:
     """Format chunk content into compact format: only new hunks (context + added lines).
 
     Omits removed lines and __old hunk__ sections entirely.
     Keeps ## File: headers and __new hunk__ markers for structure.
     """
-    sections = _parse_file_sections(content, continuation)
+    sections = _parse_file_sections(content, section_paths, continuation)
 
     if not sections:
         return content
@@ -254,7 +245,7 @@ def _format_compact(
 def format_chunk(
     content: str,
     mode: FormatMode,
-    chunk_files: list[str],
+    section_paths: list[str],
     continuation: HunkContinuation | None = None,
 ) -> str:
     """Format chunk content according to the specified mode.
@@ -262,7 +253,7 @@ def format_chunk(
     Args:
         content: Raw diff chunk content.
         mode: The format mode to apply.
-        chunk_files: List of file paths in this chunk.
+        section_paths: Display path for each section, in patch order.
         continuation: Hunk position when this chunk starts inside a hunk.
 
     Returns:
@@ -271,7 +262,7 @@ def format_chunk(
     if mode == FormatMode.RAW:
         return content
     if mode == FormatMode.ANNOTATED:
-        return _format_annotated(content, chunk_files, continuation)
+        return _format_annotated(content, section_paths, continuation)
     if mode == FormatMode.COMPACT:
-        return _format_compact(content, chunk_files, continuation)
+        return _format_compact(content, section_paths, continuation)
     return content

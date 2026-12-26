@@ -136,6 +136,12 @@ def _apply_output_guard(output: str) -> str:
         f'bytes (limit {limit}). Retry with format="compact", or re-load the diff '
         f"with a smaller max_chunk_bytes.]"
     )
+    if len(marker) > limit:
+        if limit < len("[TRUNCATED]"):
+            raise ValueError(
+                "DIFFCHUNK_MAX_OUTPUT_BYTES is too small for a truncation marker"
+            )
+        return "[TRUNCATED]"
     return shown + marker
 
 
@@ -211,7 +217,7 @@ class DiffChunkTools:
         self._sessions_lock = threading.Lock()
         self.chunker = DiffChunker()
 
-    def _canonical_path(self, absolute_file_path: str) -> tuple[str, str | None]:
+    def canonical_path(self, absolute_file_path: str) -> tuple[str, str | None]:
         """Return the real path and any Git Bash alias used to reach it."""
         path = os.path.realpath(os.path.expanduser(absolute_file_path))
         if not os.path.exists(path):
@@ -239,7 +245,7 @@ class DiffChunkTools:
         with_files: bool = False,
     ) -> tuple[DiffSession, _FileIndex]:
         """Resolve the filtered view and any requested originals from one read."""
-        path, alias = self._canonical_path(absolute_file_path)
+        path, alias = self.canonical_path(absolute_file_path)
         explicit_load = options is not None
         if explicit_load:
             if not os.path.exists(path):
@@ -313,7 +319,7 @@ class DiffChunkTools:
         options: _LoadOptions,
     ) -> DiffSession:
         def patterns(value: str | None) -> list[str] | None:
-            return [p.strip() for p in value.split(",") if p.strip()] if value else None
+            return [p for p in value.split(",") if p] if value else None
 
         session = DiffSession(resolved_file_path)
         start = time.monotonic()
@@ -460,7 +466,9 @@ class DiffChunkTools:
 
         content = chunk.content
         if mode != FormatMode.RAW:
-            content = format_chunk(content, mode, chunk.files, chunk.continuation)
+            content = format_chunk(
+                content, mode, chunk.section_paths, chunk.continuation
+            )
 
         if include_context:
             header = f"=== Chunk {chunk.number} of {len(session.chunks)} ===\n"
@@ -488,7 +496,7 @@ class DiffChunkTools:
                 "Pattern must be a non-empty string. Use '*' to match all files, '*.py' for Python files, or 'src/*' for a directory."
             )
 
-        matching_chunks = session.find_chunks_for_files(pattern.strip())
+        matching_chunks = session.find_chunks_for_files(pattern)
 
         return matching_chunks
 
@@ -512,7 +520,6 @@ class DiffChunkTools:
         if not isinstance(file_path, str) or not file_path.strip():
             raise ValueError("file_path must be a non-empty string")
 
-        file_path = file_path.strip()
         all_files = list(session.file_to_chunks.keys())
 
         # Try exact match first, then case-insensitive, then glob
@@ -589,7 +596,6 @@ class DiffChunkTools:
         resolved_views: list[list[str]] = []
         delivered: set[int] = set()
         for request in file_paths:
-            request = request.strip()
             matches = [f for f in all_files if f == request]
             glob_matched = False
             if not matches:
@@ -664,7 +670,7 @@ class DiffChunkTools:
 
         Evict every version of the canonical path, including deleted files.
         """
-        canonical_path, _ = self._canonical_path(absolute_file_path)
+        canonical_path, _ = self.canonical_path(absolute_file_path)
         with self._sessions_lock:
             paths = {canonical_path}
             if _is_windows_tmp_request(absolute_file_path):

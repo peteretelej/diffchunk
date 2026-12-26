@@ -76,7 +76,9 @@ def test_continuation_positions_and_raw_content(tools, budget_env, tmp_path, max
     assert "\n".join(part.removeprefix(HEADER) for part in raw) == body
 
     second = next(iter(tools.sessions.values())).chunks[1]
-    (section,) = _parse_file_sections(second.content, second.continuation)
+    (section,) = _parse_file_sections(
+        second.content, second.section_paths, second.continuation
+    )
     (hunk,) = section.hunks
     assert [(line.old_line, line.new_line) for line in hunk.lines] == [
         (12, 22),

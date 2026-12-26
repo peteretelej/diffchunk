@@ -244,7 +244,7 @@ class _EvidenceInput:
         return ByteRange(self.lines[start].span.start, self.lines[end - 1].span.end)
 
 
-def _auto_codec(data: bytes) -> str:
+def auto_codec(data: bytes) -> str:
     if data.startswith(codecs.BOM_UTF32_LE):
         return "utf-32-le"
     if data.startswith(codecs.BOM_UTF32_BE):
@@ -279,7 +279,7 @@ def _resolve_encoding(
     if not isinstance(requested, str) or not requested.strip() or "\0" in requested:
         raise ValueError("Cannot decode patch with the selected encoding")
     if requested == "auto":
-        return _auto_codec(data), "auto"
+        return auto_codec(data), "auto"
     try:
         name = codecs.lookup(requested).name
     except LookupError:
@@ -444,15 +444,20 @@ def _pair_splits(raw: bytes, separator: bytes) -> Iterator[tuple[bytes, bytes]]:
         yield raw[:split], raw[split + len(separator) :]
 
 
+def _iter_label_pairs(
+    raw: bytes, separator: bytes, marker: bool = False
+) -> Iterator[_LabelPair]:
+    for left, right in _pair_splits(raw, separator):
+        try:
+            yield _label(left, True, marker), _label(right, True, marker)
+        except ValueError:
+            continue
+
+
 def _label_pairs(
     raw: bytes, separator: bytes, marker: bool = False
 ) -> list[_LabelPair]:
-    pairs = []
-    for left, right in _pair_splits(raw, separator):
-        try:
-            pairs.append((_label(left, True, marker), _label(right, True, marker)))
-        except ValueError:
-            continue
+    pairs = list(_iter_label_pairs(raw, separator, marker))
     if not pairs:
         raise ValueError("Unrecognized Git path pair")
     return pairs
@@ -635,6 +640,98 @@ def _evidence_paths(
         )
 
     return resolve(0, b"a/", not added), resolve(1, b"b/", not deleted)
+
+
+def _navigation_label(path: bytes) -> str:
+    if not path:
+        raise ValueError("Empty Git path. Use exact lookup by section ID.")
+    try:
+        name = path.decode("utf-8")
+    except UnicodeDecodeError:
+        return repr(path)
+    if (
+        not name.isprintable()
+        or name.isspace()
+        or name.startswith(("'", '"'))
+        or "\\" in name
+    ):
+        return repr(name)
+    return name
+
+
+def navigation_paths(section: str) -> list[str]:
+    """Use conventional Git names or intact display labels, never guessed prefixes."""
+    metadata = (
+        section.partition("\n@@")[0].encode("utf-8", "surrogateescape").split(b"\n")
+    )
+    header = metadata[0].removeprefix(b"diff --git ")
+    added = deleted = False
+    markers: list[_LabelPair] = []
+    old_path = new_path = None
+    for i, line in enumerate(metadata[1:], 1):
+        if (
+            line.startswith(b"--- ")
+            and i + 1 < len(metadata)
+            and metadata[i + 1].startswith(b"+++ ")
+        ):
+            markers = [_file_markers(line, metadata[i + 1], True)]
+            break
+        if line.startswith(b"Binary files ") and line.endswith(b" differ"):
+            markers = _binary_labels(line)
+            break
+        if line.startswith(b"new file mode "):
+            added = True
+        elif line.startswith(b"deleted file mode "):
+            deleted = True
+        elif line.startswith((b"rename from ", b"copy from ")):
+            old_path = _path_octets(line.split(b" ", 2)[2], True)
+        elif line.startswith((b"rename to ", b"copy to ")):
+            new_path = _path_octets(line.split(b" ", 2)[2], True)
+        elif line == b"GIT binary patch":
+            break
+
+    candidates = {(a.octets, b.octets) for a, b in markers}
+    match = None
+    for old, new in _iter_label_pairs(header, b" "):
+        left, right = old.octets, new.octets
+        assert left is not None and right is not None
+        if old_path and not left.endswith(old_path):
+            continue
+        if new_path and not right.endswith(new_path):
+            continue
+        for before, after in candidates or {
+            (None if added else left, None if deleted else right)
+        }:
+            if before is not None and (added or before != left):
+                continue
+            if after is not None and (deleted or after != right):
+                continue
+            if match is not None:
+                raise ValueError("Ambiguous Git paths. Use exact lookup by section ID.")
+            match = left, right, before is None, after is None
+
+    if match is None or (match[2] and match[3]):
+        raise ValueError("Conflicting Git paths. Use exact lookup by section ID.")
+    left, right, added, deleted = match
+    if left.startswith(b"a/") and right.startswith(b"b/"):
+        left, right = left[2:], right[2:]
+    if deleted:
+        return [_navigation_label(left)]
+    if added or left == right:
+        return [_navigation_label(right)]
+    return [_navigation_label(left), _navigation_label(right)]
+
+
+def _binary_labels(line: bytes) -> list[_LabelPair]:
+    labels = line[len(b"Binary files ") : -len(b" differ")]
+    return _label_pairs(labels, b" and ", marker=True)
+
+
+def _file_markers(old: bytes, new: bytes, git: bool) -> _LabelPair:
+    return (
+        _label(old[4:].split(b"\t", 1)[0], git, marker=True),
+        _label(new[4:].split(b"\t", 1)[0], git, marker=True),
+    )
 
 
 _HUNK = re.compile(
@@ -956,10 +1053,7 @@ def _section(
                 break
             if i + 1 == len(lines) or not lines[i + 1].startswith(b"+++ "):
                 raise ValueError("Unpaired unified file markers")
-            markers = (
-                _label(line[4:].split(b"\t", 1)[0], git, marker=True),
-                _label(lines[i + 1][4:].split(b"\t", 1)[0], git, marker=True),
-            )
+            markers = _file_markers(line, lines[i + 1], git)
             i += 2
             continue
         if line.startswith(b"@@") and markers is not None and not binary:
@@ -1012,8 +1106,7 @@ def _section(
                 raise ValueError("Repeated Git path metadata")
             extended[name] = _label(path_bytes, True)
         elif line.startswith(b"Binary files ") and line.endswith(b" differ"):
-            labels = line[len(b"Binary files ") : -len(b" differ")]
-            binary_pairs = _label_pairs(labels, b" and ", marker=True)
+            binary_pairs = _binary_labels(line)
             binary = True
         elif line == b"GIT binary patch":
             binary = True
@@ -1191,7 +1284,7 @@ def _preamble_end(lines: list[bytes]) -> int:
 
 
 _GIT_SHOW_COMMIT = re.compile(rb"commit [0-9a-fA-F]{3,64}(?: \(.*\))?")
-_GIT_SIGNATURE_VERSION = re.compile(rb"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*")
+GIT_SIGNATURE_VERSION = re.compile(rb"[0-9]+\.[0-9]+\.[0-9]+(?:[.-][A-Za-z0-9]+)*")
 
 
 def _extract_with_settings(
@@ -1220,7 +1313,7 @@ def _extract_with_settings(
         if sections and lines[i] == b"-- ":
             if (
                 i + 1 >= len(lines)
-                or not _GIT_SIGNATURE_VERSION.fullmatch(lines[i + 1])
+                or not GIT_SIGNATURE_VERSION.fullmatch(lines[i + 1])
                 or any(lines[i + 2 :])
                 or extents[i].terminator == "none"
                 or extents[i + 1].terminator != extents[i].terminator
@@ -1276,6 +1369,6 @@ def replay_evidence(data: bytes, settings: EvidenceSettings) -> ComparisonEviden
         or settings.git_object_format not in ("sha1", "sha256", "unknown")
     ):
         raise ValueError("Invalid evidence settings")
-    if settings.decoding_policy == "auto" and settings.encoding != _auto_codec(data):
+    if settings.decoding_policy == "auto" and settings.encoding != auto_codec(data):
         raise ValueError("Recorded auto encoding does not match patch bytes")
     return _extract_with_settings(data, settings)

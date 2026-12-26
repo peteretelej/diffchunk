@@ -70,6 +70,7 @@ class DiffChunk:
     number: int
     content: str
     files: list[str]
+    section_paths: list[str]
     line_count: int
     parent_file: str | None = None
     sub_chunk_index: int | None = None

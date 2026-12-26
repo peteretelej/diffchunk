@@ -1,65 +1,101 @@
 """Diff file parsing functionality."""
 
 import fnmatch
-import io
-import logging
 import re
 from collections.abc import Iterator
 
-logger = logging.getLogger("diffchunk")
+from .comparison import GIT_SIGNATURE_VERSION, auto_codec, navigation_paths
 
-_CHANGE = re.compile(r"^(?:\+(?!\+\+)|-(?!--))[^\S\n]*\S", re.MULTILINE)
+_FILE_HEADER = re.compile(r"^diff --git ", re.MULTILINE)
+HUNK_HEADER = re.compile(
+    r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$", re.MULTILINE
+)
+_INVALID_UTF8 = re.compile(r"[\udc80-\udcff]+")
+
+
+def _display_bytes(match: re.Match[str]) -> str:
+    raw = match.group().encode("utf-8", errors="surrogateescape")
+    return f"[undecodable UTF-8: {raw.hex(' ')}]"
+
+
+def _restore_blank_context(section: str) -> str:
+    """Git diff.suppressBlankEmpty omits the prefix on blank context records."""
+    if "\n\n" not in section and not section.endswith("\n"):
+        return section
+    lines = section.split("\n")
+    old = new = 0
+    for index, line in enumerate(lines):
+        if match := HUNK_HEADER.match(line):
+            old, new = int(match[2] or 1), int(match[4] or 1)
+        elif line.startswith("-"):
+            old -= 1
+        elif line.startswith("+"):
+            new -= 1
+        elif line.startswith(" ") or (not line and old > 0 and new > 0):
+            lines[index] = line or " "
+            old -= 1
+            new -= 1
+    return "\n".join(lines)
 
 
 class DiffParser:
     """Parser for unified diff files."""
 
-    def __init__(self):
-        self.file_header_pattern = re.compile(r"diff --git a/(.*) b/(.*)")
-        self.index_pattern = re.compile(r"^index [a-f0-9]+\.\.[a-f0-9]+")
-        self.file_mode_pattern = re.compile(r"^(new|deleted) file mode")
-        self.binary_pattern = re.compile(r"^Binary files .* differ$")
-        self.hunk_header_pattern = re.compile(
-            r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@"
-        )
-
     def parse_sections(self, data: bytes) -> Iterator[tuple[list[str], str]]:
-        """Yield original sections in patch order, including both names of a rename."""
+        """Yield previews in patch order, including both names of a rename."""
         text = self.decode(data)
-        start = None
-        names: list[str] = []
-        pos = 0
-        while True:
-            match = self.file_header_pattern.match(text, pos)
-            if match:
-                if start is not None:
-                    yield names, text[start : pos - 1]
-                old, new = match.groups()
-                names = [old] if old == new else [old, new]
-                start = pos
-            boundary = text.find("\ndiff --git a/", pos)
-            if boundary == -1:
-                break
-            pos = boundary + 1
-        if start is not None:
-            yield names, text[start:-1] if text.endswith("\n") else text[start:]
+        if "\n-- \n" in text and text.endswith("\n"):
+            body, _, version = text.rpartition("\n-- \n")
+            if GIT_SIGNATURE_VERSION.fullmatch(
+                version.rstrip("\n").encode("utf-8", "surrogateescape")
+            ):
+                text = body + "\n"
+        sections = _FILE_HEADER.split(text)
+        for part in sections[1:]:
+            section = "diff --git " + part.removesuffix("\n")
+            names = navigation_paths(section)
+            section = _restore_blank_context(section)
+            yield names, _INVALID_UTF8.sub(_display_bytes, section)
+
+    @staticmethod
+    def decode(data: bytes) -> str:
+        """Only LF frames a Git record. A no-newline marker leaves its CR as data."""
+        codec = auto_codec(data)
+        text = data.decode(
+            codec, errors="surrogateescape" if codec == "utf-8" else "strict"
+        )
+        text = text.removeprefix("\ufeff")
+        if "\r\n" in text:
+            text = re.sub(r"\r\n(?!\\ No newline at end of file(?:\n|$))", "\n", text)
+        return text
+
+    @staticmethod
+    def _changes(content: str, header_lines: int | None = None) -> Iterator[str]:
+        if header_lines is None:
+            header = HUNK_HEADER.search(content)
+            if header is None:
+                return
+            start = header.end() + 1
+        else:
+            start = 0
+            for _ in range(header_lines):
+                start = content.index("\n", start) + 1
+        for line in content[start:].split("\n"):
+            if line.startswith(("+", "-")):
+                yield line
 
     def is_trivial_change(self, content: str) -> bool:
-        """Check if change is trivial (whitespace only)."""
-        return _CHANGE.search(content) is None
+        return not any(line[1:].strip() for line in self._changes(content))
 
-    def count_changes(self, content: str) -> tuple[int, int]:
-        """Count added and removed body lines in diff content.
-
-        Returns (added, removed). File metadata lines (---/+++), hunk
-        headers, and context lines count toward neither total.
-        """
-        added = content.count("\n+") - content.count("\n+++")
-        removed = content.count("\n-") - content.count("\n---")
-        if content.startswith("+") and not content.startswith("+++"):
-            added += 1
-        elif content.startswith("-") and not content.startswith("---"):
-            removed += 1
+    def count_changes(
+        self, content: str, header_lines: int | None = None
+    ) -> tuple[int, int]:
+        added = removed = 0
+        for line in self._changes(content, header_lines):
+            if line.startswith("+"):
+                added += 1
+            else:
+                removed += 1
         return added, removed
 
     def is_generated_file(self, files: list[str]) -> bool:
@@ -116,40 +152,6 @@ class DiffParser:
         return True  # Include by default if no patterns specified
 
     @staticmethod
-    def decode(data: bytes) -> str:
-        """Decode the verified bytes with universal newlines."""
-        import chardet
-
-        result = chardet.detect(data[:8192], exclude_encodings=["utf-7"])
-
-        # Use detected encoding if confident, otherwise UTF-8
-        encoding = (
-            result.get("encoding") if result.get("confidence", 0) > 0.7 else "utf-8"
-        )
-        logger.debug(
-            "Detected encoding %s (confidence %.1f)",
-            encoding,
-            result.get("confidence", 0),
-        )
-
-        try:
-            with io.TextIOWrapper(io.BytesIO(data), encoding=encoding) as f:
-                content = f.read()
-        except UnicodeDecodeError:
-            with io.TextIOWrapper(
-                io.BytesIO(data), encoding="utf-8", errors="replace"
-            ) as f:
-                content = f.read()
-
-        content = content.removeprefix("\ufeff")
-        # The old splitlines(keepends=True) kept these separators as content
-        # and still started a new line after each one.
-        for separator in "\v\f\x1c\x1d\x1e\x85\u2028\u2029":
-            if separator in content:
-                content = content.replace(separator, separator + "\n")
-        return content
-
-    @staticmethod
     def reduce_context(content: str, context_lines: int) -> str:
         """Reduce context lines in a diff file section to the specified count.
 
@@ -162,8 +164,6 @@ class DiffParser:
         """
         lines = content.rstrip("\n").split("\n")
 
-        hunk_header_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
-
         # Separate file header from hunks
         header_lines: list[str] = []
         hunks: list[tuple[str, list[str]]] = []  # (hunk_header, body_lines)
@@ -173,7 +173,7 @@ class DiffParser:
         current_hunk_body: list[str] = []
 
         for line in lines:
-            if hunk_header_re.match(line):
+            if HUNK_HEADER.match(line):
                 # Save previous hunk if any
                 if in_hunk:
                     hunks.append((current_hunk_header, current_hunk_body))
@@ -201,9 +201,9 @@ class DiffParser:
         for hunk_header, body in hunks:
             classified: list[tuple[str, str]] = []
             for line in body:
-                if line.startswith("+") and not line.startswith("+++"):
+                if line.startswith("+"):
                     classified.append(("add", line))
-                elif line.startswith("-") and not line.startswith("---"):
+                elif line.startswith("-"):
                     classified.append(("remove", line))
                 elif line == "\\ No newline at end of file":
                     classified.append(("meta", line))
@@ -247,7 +247,7 @@ class DiffParser:
         output_hunks: list[str] = []
 
         for hunk_header, marked in reduced_hunks:
-            m = hunk_header_re.match(hunk_header)
+            m = HUNK_HEADER.match(hunk_header)
             if not m:
                 continue
             orig_old_start = int(m.group(1))
@@ -266,8 +266,8 @@ class DiffParser:
                 tuple[str, str, int, int]
             ] = []  # (type, text, old_pos, new_pos)
 
-            old_pos = orig_old_start
-            new_pos = orig_new_start
+            old_pos = orig_old_start + (m.group(2) == "0")
+            new_pos = orig_new_start + (m.group(4) == "0")
 
             for line_type, text, keep_flag in marked:
                 if keep_flag:
@@ -320,6 +320,9 @@ class DiffParser:
                     1 for lt, _, _, _ in sub if lt in ("context", "add")
                 )
 
+                sub_old_start -= sub_old_count == 0
+                sub_new_start -= sub_new_count == 0
+
                 # Build header - use trailing context from the original header
                 # only for the first sub-hunk
                 ctx_text = trailing_context if sub is sub_hunks[0] else ""
@@ -337,7 +340,5 @@ class DiffParser:
         return "\n".join(header_lines) + "\n" + "\n".join(output_hunks)
 
     def count_lines(self, content: str) -> int:
-        """Count meaningful lines in diff content."""
-        return len(
-            [line for line in content.split("\n") if line and not line.isspace()]
-        )
+        """Count patch records, including blank context lines with a space prefix."""
+        return sum(bool(line) for line in content.split("\n"))
